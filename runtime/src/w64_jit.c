@@ -237,6 +237,14 @@ int w64_jit_setup(const char *userdir)
     w64_jit_stats(&comp, &cached);
     w64_log("[jit] Lazy JIT ready (%d PE images, %llu cached functions from %s)",
             g_nmods, (unsigned long long)cached, cdir);
+    {
+        extern void w64_jit_table_stats(uint64_t *used, uint64_t *overflow, uint64_t *slots);
+        uint64_t used = 0, over = 0, slots = 0;
+        w64_jit_table_stats(&used, &over, &slots);
+        w64_log("[jit] code table: %llu of %llu slots used (%.0f%%), %llu in the locked overflow map",
+                (unsigned long long)used, (unsigned long long)slots, slots ? 100.0 * (double)used / (double)slots : 0.0,
+                (unsigned long long)over);
+    }
     g_jit_ready = 1;
     return 0;
 }

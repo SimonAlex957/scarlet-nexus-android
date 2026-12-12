@@ -30,9 +30,12 @@ struct JitEngine {
 
 impl JitEngine {
     fn new() -> Self {
+        let nt_table = CodeTable::new();
+        // JIT code probes the table inline (HelperId::CodeTable); the slot array never moves.
+        memory::CODE_TABLE_BASE.store(nt_table.slots_base(), Ordering::Release);
         Self {
             images: RwLock::new(Vec::new()),
-            nt_table: CodeTable::new(),
+            nt_table,
             arena: WxArena::new(),
             compile_lock: Mutex::new(()),
             cache: RwLock::new(None),
@@ -142,6 +145,18 @@ pub unsafe extern "C" fn w64_jit_lookup_host_pc(host_pc: usize, off_out: *mut us
         return va;
     }
     0
+}
+
+/// Code table fill: slots in use, entries that overflowed into the locked fallback map, total slots.
+#[no_mangle]
+pub unsafe extern "C" fn w64_jit_table_stats(used: *mut u64, overflow: *mut u64, slots: *mut u64) {
+    let (u, o, s) = match ENGINE.get() {
+        Some(eng) => eng.nt_table.stats(),
+        None => (0, 0, 0),
+    };
+    if !used.is_null() { *used = u; }
+    if !overflow.is_null() { *overflow = o; }
+    if !slots.is_null() { *slots = s; }
 }
 
 /// Profiler support: (native address, guest VA) pairs of all compiled functions, see

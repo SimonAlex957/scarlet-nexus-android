@@ -87,6 +87,160 @@ static void ci_resolve(char *p)
     snprintf(p, 1024, "%s", out);
 }
 
+/* ------------------------------------------------------------------ game folder index */
+/* The game never writes to its own folder (saves and config go under C:\Users), and on Android
+ * that folder usually sits on an SD card behind the FUSE daemon: a lookup of a missing file costs
+ * ~0.5 ms there, and the case-insensitive fallback above (an lstat per component plus a directory
+ * listing) ~5 ms. UE4 probes ~5,000 missing ini files during PreInit (NoRedist, NotForLicensees,
+ * every plugin's Config folder), which made ~25 s of each boot - and over 80 s when the FUSE
+ * daemon was slow after a crash, long enough to look like a hang. So the folder tree is listed
+ * once and lookups under it are answered from memory: real-case name and stat for files that
+ * exist, ENOENT/ENOTDIR for the rest. Any write under the folder turns the index off.
+ * W64_GAMEIDX=0 disables it. */
+typedef struct { char *key; char *real; struct stat st; } gent_t;     /* key: lower-case relative path */
+static gent_t *g_gidx;                       /* open addressing, g_gidx_mask + 1 slots */
+static size_t g_gidx_mask;
+static char g_groot[1024];
+static size_t g_groot_len;
+static int g_gidx_ok;                        /* 1 = built and valid (atomic) */
+static pthread_once_t g_gidx_once = PTHREAD_ONCE_INIT;
+
+static uint64_t gidx_hash(const char *k, size_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)k[i]) * 0x100000001b3ull;
+    return h;
+}
+static gent_t *gidx_find(const char *key, size_t n)
+{
+    for (size_t i = gidx_hash(key, n) & g_gidx_mask; g_gidx[i].key; i = (i + 1) & g_gidx_mask)
+        if (!strncmp(g_gidx[i].key, key, n) && !g_gidx[i].key[n]) return &g_gidx[i];
+    return NULL;
+}
+typedef struct { gent_t *v; size_t n, cap; int bad; } gwalk_t;
+static void gidx_add(gwalk_t *w, const char *rel, const struct stat *st)
+{
+    if (w->n == w->cap) {
+        w->cap = w->cap ? w->cap * 2 : 1024;
+        gent_t *nv = realloc(w->v, sizeof *nv * w->cap);
+        if (!nv) { w->bad = 1; return; }
+        w->v = nv;
+    }
+    gent_t *e = &w->v[w->n++];
+    e->real = strdup(rel);
+    e->key = strdup(rel);
+    if (!e->real || !e->key) { w->bad = 1; return; }
+    for (char *p = e->key; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+    e->st = *st;
+}
+static void gidx_walk(gwalk_t *w, const char *abs, const char *rel, int depth)
+{
+    DIR *d = opendir(abs);
+    if (!d) { w->bad = 1; return; }
+    struct dirent *de;
+    while (!w->bad && (de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char a[1024], r[1024];
+        if (snprintf(a, sizeof a, "%s/%s", abs, de->d_name) >= (int)sizeof a ||
+            snprintf(r, sizeof r, "%s%s%s", rel, *rel ? "/" : "", de->d_name) >= (int)sizeof r) { w->bad = 1; break; }
+        struct stat st;
+        if (stat(a, &st)) { w->bad = 1; break; }
+        gidx_add(w, r, &st);
+        if (S_ISDIR(st.st_mode)) {
+            if (depth >= 32 || w->n > 200000) { w->bad = 1; break; }
+            gidx_walk(w, a, r, depth + 1);
+        }
+    }
+    closedir(d);
+}
+static void gidx_build(void)
+{
+    const char *e = getenv("W64_GAMEIDX");
+    if ((e && atoi(e) == 0) || w64_gamedir[0] != '/') return;
+    snprintf(g_groot, sizeof g_groot, "%s", w64_gamedir);
+    g_groot_len = strlen(g_groot);
+    while (g_groot_len > 1 && g_groot[g_groot_len - 1] == '/') g_groot[--g_groot_len] = 0;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    struct stat rst;
+    gwalk_t w = { 0 };
+    if (stat(g_groot, &rst) || !S_ISDIR(rst.st_mode)) w.bad = 1;
+    else { gidx_add(&w, "", &rst); gidx_walk(&w, g_groot, "", 0); }
+    size_t slots = 1024;
+    while (!w.bad && slots < w.n * 4) slots *= 2;
+    if (!w.bad) g_gidx = calloc(slots, sizeof *g_gidx);
+    if (w.bad || !g_gidx) {
+        w64_log("[file] game folder index off: could not list %s", g_groot);
+        for (size_t i = 0; i < w.n; i++) { free(w.v[i].key); free(w.v[i].real); }
+        free(w.v); free(g_gidx); g_gidx = NULL;
+        return;
+    }
+    g_gidx_mask = slots - 1;
+    for (size_t i = 0; i < w.n; i++) {
+        size_t n = strlen(w.v[i].key), j = gidx_hash(w.v[i].key, n) & g_gidx_mask;
+        while (g_gidx[j].key) j = (j + 1) & g_gidx_mask;
+        g_gidx[j] = w.v[i];
+    }
+    free(w.v);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    w64_log("[file] game folder index: %zu entries in %.0f ms; lookups under %s answered from memory", w.n,
+            (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6, g_groot);
+    __atomic_store_n(&g_gidx_ok, 1, __ATOMIC_RELEASE);
+}
+static int under_groot(const char *path)
+{
+    return g_groot_len && !strncmp(path, g_groot, g_groot_len) && (path[g_groot_len] == 0 || path[g_groot_len] == '/');
+}
+/* host path -> 1 exists (st and real-case path filled), 0 does not exist (errno set),
+ * -1 not under the game folder or no index (caller asks the file system) */
+static int gidx_lookup(const char *path, struct stat *st, char *real, size_t cap)
+{
+    pthread_once(&g_gidx_once, gidx_build);
+    if (!__atomic_load_n(&g_gidx_ok, __ATOMIC_ACQUIRE) || !under_groot(path)) return -1;
+    const char *rel = path + g_groot_len;
+    while (*rel == '/') rel++;
+    char key[1024];
+    size_t n = strlen(rel);
+    if (n >= sizeof key) return -1;
+    memcpy(key, rel, n + 1);
+    int slash = 0;
+    while (n && key[n - 1] == '/') { key[--n] = 0; slash = 1; }
+    for (char *p = key; *p; p++) {
+        if (*p >= 'A' && *p <= 'Z') *p += 32;
+        if (p[0] == '.' && (p == key || p[-1] == '/') && (p[1] == '/' || !p[1] || (p[1] == '.' && (p[2] == '/' || !p[2]))))
+            return -1;                                      /* "." or ".." left in: let the file system decide */
+    }
+    gent_t *e = gidx_find(key, n);
+    if (e) {
+        if (slash && !S_ISDIR(e->st.st_mode)) { errno = ENOTDIR; return 0; }
+        if (st) *st = e->st;
+        if (real) snprintf(real, cap, "%s%s%s", g_groot, *e->real ? "/" : "", e->real);
+        return 1;
+    }
+    /* missing: ENOTDIR when a parent is a file, as stat would say */
+    errno = ENOENT;
+    for (size_t i = 0; i < n; i++)
+        if (key[i] == '/') {
+            gent_t *p = gidx_find(key, i);
+            if (!p) break;
+            if (!S_ISDIR(p->st.st_mode)) { errno = ENOTDIR; break; }
+        }
+    return 0;
+}
+/* stat() that answers from the index under the game folder */
+static int xstat(const char *path, struct stat *st)
+{
+    int g = gidx_lookup(path, st, NULL, 0);
+    return g == 1 ? 0 : g == 0 ? -1 : stat(path, st);
+}
+/* call before anything that creates, changes or removes a host path */
+static void gidx_touch(const char *path)
+{
+    if (!__atomic_load_n(&g_gidx_ok, __ATOMIC_ACQUIRE) || !under_groot(path)) return;
+    __atomic_store_n(&g_gidx_ok, 0, __ATOMIC_RELEASE);
+    w64_log("[file] game folder index off: the game changes %s", path);
+}
+
 void w64_host_path(const char *win, char *out, size_t cap)
 {
     char tmp[1024], norm[1024];
@@ -115,7 +269,10 @@ void w64_host_path(const char *win, char *out, size_t cap)
         *w++ = *r++;
     }
     *w = 0;
-    ci_resolve(tmp);
+    char real[1024];
+    int g = gidx_lookup(tmp, NULL, real, sizeof real);
+    if (g == 1) { snprintf(out, cap, "%s", real); return; }
+    if (g < 0) ci_resolve(tmp);          /* g == 0: missing; keep the name as given, like ci_resolve */
     snprintf(out, cap, "%s", tmp);
 }
 
@@ -144,6 +301,43 @@ static uint32_t errno_to_win(int e)
     case ENOTEMPTY: return ERROR_DIR_NOT_EMPTY;
     }
     return 31; /* ERROR_GEN_FAILURE */
+}
+
+/* ------------------------------------------------------------------ lookup trace */
+/* W64_FILES=1: every open / attribute / find lookup with its result, the time it took and the
+ * guest return address goes to <userdir>/files.log (buffered, flushed once a second). */
+static FILE *g_ftrace;
+static int g_ftrace_on = -1;
+static pthread_mutex_t g_ftrace_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t ftrace_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+static uint64_t ftrace_begin(void)
+{
+    if (g_ftrace_on < 0) g_ftrace_on = getenv("W64_FILES") != NULL;
+    return g_ftrace_on ? ftrace_now() : 0;
+}
+static void ftrace_end(uint64_t t0, CPU *c, const char *op, const char *path, int ok)
+{
+    if (!t0) return;
+    uint64_t t1 = ftrace_now();
+    static uint64_t last_flush;
+    pthread_mutex_lock(&g_ftrace_mu);
+    if (!g_ftrace) {
+        char p[1100];
+        snprintf(p, sizeof p, "%s/files.log", w64_userdir);
+        g_ftrace = fopen(p, "w");
+    }
+    if (g_ftrace) {
+        fprintf(g_ftrace, "%llu.%06llu %s %s %llu %s from %#llx\n", (unsigned long long)(t0 / 1000000u),
+                (unsigned long long)(t0 % 1000000u), op, ok ? "ok" : "no", (unsigned long long)(t1 - t0), path,
+                (unsigned long long)rd64(c->rsp));
+        if (t1 - last_flush > 1000000u) { fflush(g_ftrace); last_flush = t1; }
+    }
+    pthread_mutex_unlock(&g_ftrace_mu);
 }
 
 /* ------------------------------------------------------------------ file objects */
@@ -237,7 +431,7 @@ static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint
         return w64_handle_new(H_FILE, o);
     }
     struct stat st;
-    int exists = stat(path, &st) == 0;
+    int exists = xstat(path, &st) == 0;
     if (exists && S_ISDIR(st.st_mode)) {
         if (!(flags & 0x02000000)) { w64_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE; }   /* BACKUP_SEMANTICS */
         int fd = open(path, O_RDONLY | O_DIRECTORY);
@@ -255,10 +449,12 @@ static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint
     case 4: of |= O_CREAT; break;
     case 5: if (!exists) { w64_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE; } of |= O_TRUNC; break;
     }
+    if ((of & O_CREAT) && !exists) gidx_touch(path);
     if (of & O_CREAT) mkdirs_for(path);
-    int fd = open(path, of | O_CLOEXEC, 0666);
-    if (fd < 0 && (of & O_ACCMODE) == O_RDWR && errno == EACCES) fd = open(path, (of & ~O_ACCMODE) | O_RDONLY | O_CLOEXEC, 0666);
+    int fd = open(path, of | O_CLOEXEC, 0666), ro = 0;
+    if (fd < 0 && (of & O_ACCMODE) == O_RDWR && errno == EACCES) { fd = open(path, (of & ~O_ACCMODE) | O_RDONLY | O_CLOEXEC, 0666); ro = 1; }
     if (fd < 0) { w64_set_last_error(errno_to_win(errno)); return INVALID_HANDLE; }
+    if ((of & O_TRUNC) || (!ro && (of & O_ACCMODE) != O_RDONLY)) gidx_touch(path);   /* size/mtime may change */
     fobj_t *o = calloc(1, sizeof *o); o->fd = fd; snprintf(o->path, sizeof o->path, "%s", path);
     w64_set_last_error(exists && (disp == 2 || disp == 4) ? ERROR_ALREADY_EXISTS : 0);
     if (w64_trace) w64_log("[file] open %s -> fd %d", path, fd);
@@ -271,12 +467,11 @@ static void CreateFileW_(CPU *c)
     char p[1024];
     if (!strcmp(u, "CONOUT$")) { free(u); RET(STD_OUT); }
     if (!strcmp(u, "CONIN$")) { free(u); RET(STD_IN); }
+    uint64_t t0 = ftrace_begin();
     w64_host_path(u, p, sizeof p);
     uint64_t h = open_file(p, AU(1), AU(4), AU(5));
-    static int ftrace = -1;
-    if (ftrace < 0) ftrace = getenv("W64_FILES") != NULL;
-    if (ftrace) w64_log("[file] CreateFileW %s acc %#x disp %u -> %#llx", u, AU(1), AU(4), (unsigned long long)h);
-    else if (h == INVALID_HANDLE && w64_trace) w64_log("[file] CreateFileW %s (%s) failed %u", u, p, w64_get_last_error());
+    ftrace_end(t0, c, AU(4) == 3 ? "open" : "create", p, h != INVALID_HANDLE);
+    if (h == INVALID_HANDLE && w64_trace) w64_log("[file] CreateFileW %s (%s) failed %u", u, p, w64_get_last_error());
     free(u);
     RET(h);
 }
@@ -450,7 +645,7 @@ static void SetFileInformationByHandle_(CPU *c)
     uint32_t cls = AU(1);
     uint8_t *b = AP(2);
     if (cls == 4 || cls == 21) {         /* FileDispositionInfo(Ex): delete */
-        if (b[0] & 1) { if (o->is_dir) rmdir(o->path); else unlink(o->path); }
+        if (b[0] & 1) { gidx_touch(o->path); if (o->is_dir) rmdir(o->path); else unlink(o->path); }
         RET(1);
     }
     if (cls == 3 || cls == 22) {         /* FileRenameInfo(Ex) */
@@ -459,6 +654,7 @@ static void SetFileInformationByHandle_(CPU *c)
         char np[1024];
         w64_host_path(u, np, sizeof np);
         free(u);
+        gidx_touch(o->path); gidx_touch(np);
         if (rename(o->path, np)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
         snprintf(o->path, sizeof o->path, "%s", np);
         RET(1);
@@ -519,7 +715,7 @@ static void FlushViewOfFile_(CPU *c) { RET(1); }
 static int fill_attr_data(const char *p, uint8_t *b)
 {
     struct stat st;
-    if (stat(p, &st)) return 0;
+    if (xstat(p, &st)) return 0;
     uint32_t a = attrs_of(&st, p);
     uint64_t t;
     memcpy(b, &a, 4);
@@ -534,22 +730,30 @@ static int fill_attr_data(const char *p, uint8_t *b)
 static void GetFileAttributesW_(CPU *c)
 {
     char p[1024]; struct stat st;
+    uint64_t t0 = ftrace_begin();
     host_path_w(AW(0), p, sizeof p);
-    if (stat(p, &st)) { w64_set_last_error(errno_to_win(errno)); RET(0xFFFFFFFFu); }
+    int r = xstat(p, &st);
+    int e = errno;
+    ftrace_end(t0, c, "attr", p, r == 0);
+    if (r) { w64_set_last_error(errno_to_win(e)); RET(0xFFFFFFFFu); }
     RET(attrs_of(&st, p));
 }
 static void GetFileAttributesA_(CPU *c)
 {
     char p[1024]; struct stat st;
     w64_host_path(AS(0), p, sizeof p);
-    if (stat(p, &st)) { w64_set_last_error(errno_to_win(errno)); RET(0xFFFFFFFFu); }
+    if (xstat(p, &st)) { w64_set_last_error(errno_to_win(errno)); RET(0xFFFFFFFFu); }
     RET(attrs_of(&st, p));
 }
 static void GetFileAttributesExW_(CPU *c)
 {
     char p[1024];
+    uint64_t t0 = ftrace_begin();
     host_path_w(AW(0), p, sizeof p);
-    if (!fill_attr_data(p, AP(2))) { w64_set_last_error(errno_to_win(errno)); RET(0); }
+    int ok = fill_attr_data(p, AP(2));
+    int e = errno;
+    ftrace_end(t0, c, "attrEx", p, ok);
+    if (!ok) { w64_set_last_error(errno_to_win(e)); RET(0); }
     RET(1);
 }
 static void CreateDirectoryW_(CPU *c)
@@ -558,7 +762,8 @@ static void CreateDirectoryW_(CPU *c)
     host_path_w(AW(0), p, sizeof p);
     struct stat st;
     /* first: on a read-only mount (the game folder on Android) mkdir says EACCES even when it exists */
-    if (stat(p, &st) == 0) { w64_set_last_error(ERROR_ALREADY_EXISTS); RET(0); }
+    if (xstat(p, &st) == 0) { w64_set_last_error(ERROR_ALREADY_EXISTS); RET(0); }
+    gidx_touch(p);
     mkdirs_for(p);
     if (mkdir(p, 0777)) { w64_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno_to_win(errno)); RET(0); }
     RET(1);
@@ -567,6 +772,7 @@ static void RemoveDirectoryW_(CPU *c)
 {
     char p[1024];
     host_path_w(AW(0), p, sizeof p);
+    gidx_touch(p);
     if (rmdir(p)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     RET(1);
 }
@@ -574,6 +780,7 @@ static void DeleteFileW_(CPU *c)
 {
     char p[1024];
     host_path_w(AW(0), p, sizeof p);
+    gidx_touch(p);
     if (unlink(p)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     RET(1);
 }
@@ -581,6 +788,7 @@ static void DeleteFileA_(CPU *c)
 {
     char p[1024];
     w64_host_path(AS(0), p, sizeof p);
+    gidx_touch(p);
     if (unlink(p)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     RET(1);
 }
@@ -590,6 +798,7 @@ static void MoveFileExW_(CPU *c)
     host_path_w(AW(0), a, sizeof a);
     host_path_w(AW(1), b, sizeof b);
     if (!(AU(2) & 1) && access(b, F_OK) == 0) { w64_set_last_error(ERROR_ALREADY_EXISTS); RET(0); }
+    gidx_touch(a); gidx_touch(b);
     if (rename(a, b)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     RET(1);
 }
@@ -601,6 +810,7 @@ static void CopyFileExW_(CPU *c)
     int in = open(a, O_RDONLY);
     if (in < 0) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     if ((AU(5) & 1) && access(b, F_OK) == 0) { close(in); w64_set_last_error(ERROR_FILE_EXISTS); RET(0); }
+    gidx_touch(b);
     int out = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (out < 0) { close(in); w64_set_last_error(errno_to_win(errno)); RET(0); }
     char buf[65536]; ssize_t n;
@@ -651,6 +861,8 @@ static uint64_t find_first(const char *win, uint8_t *data)
     const char *ow = win + strlen(win);
     while (ow > win && ow[-1] != '\\' && ow[-1] != '/') ow--;
     snprintf(f->pat, sizeof f->pat, "%s", ow);
+    struct stat dst;
+    if (gidx_lookup(f->dir, &dst, NULL, 0) == 0) { free(f); w64_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE; }
     f->d = opendir(f->dir);
     if (!f->d) { free(f); w64_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE; }
     if (!find_fill(f, data)) { closedir(f->d); free(f); w64_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE; }
@@ -977,6 +1189,7 @@ static void CopyFileW_(CPU *c)
     int in = open(a, O_RDONLY);
     if (in < 0) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     if (AU(2) && access(b, F_OK) == 0) { close(in); w64_set_last_error(ERROR_FILE_EXISTS); RET(0); }
+    gidx_touch(b);
     int out = open(b, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (out < 0) { close(in); w64_set_last_error(errno_to_win(errno)); RET(0); }
     char buf[65536]; ssize_t n;
@@ -990,7 +1203,8 @@ static void ReplaceFileW_(CPU *c)
     char a[1024], b[1024];
     host_path_w(AW(0), a, sizeof a);
     host_path_w(AW(1), b, sizeof b);
-    if (A(2)) { char k[1024]; host_path_w(AW(2), k, sizeof k); rename(a, k); }
+    gidx_touch(a); gidx_touch(b);
+    if (A(2)) { char k[1024]; host_path_w(AW(2), k, sizeof k); gidx_touch(k); rename(a, k); }
     if (rename(b, a)) { w64_set_last_error(errno_to_win(errno)); RET(0); }
     RET(1);
 }

@@ -2,7 +2,7 @@
 //! Operates directly on the user's mapped PE image in RAM (zero game bytes in repo).
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug)]
 pub struct MappedPe {
@@ -11,6 +11,10 @@ pub struct MappedPe {
     pub size: usize,
     /// Sorted non-overlapping `(lo, hi)` `.pdata` RUNTIME_FUNCTION ranges (absolute VAs).
     pub pdata: Vec<(u64, u64)>,
+    /// For each `pdata` range, the start VA of the function it belongs to. MSVC splits many
+    /// functions into several ranges (UNW_FLAG_CHAININFO "chunks", often adjacent and hot);
+    /// the chain leads to the primary range, whose start is the root.
+    pub pdata_root: Vec<u64>,
     /// Function start VAs whose `.pdata` unwind info carries UNW_FLAG_EHANDLER or UNW_FLAG_UHANDLER.
     pub eh_funcs: HashSet<u64>,
     pub code_lo: u64,
@@ -23,6 +27,7 @@ impl MappedPe {
     /// Parse PE64 headers directly from the mapped image in memory.
     pub unsafe fn from_memory(base: u64, bytes: *const u8, size: usize) -> Self {
         let mut pdata = Vec::new();
+        let mut pdata_root = Vec::new();
         let mut eh_funcs = HashSet::new();
         let mut code_lo = base.saturating_add(0x1000);
         let mut code_hi = base.saturating_add(size as u64);
@@ -43,6 +48,7 @@ impl MappedPe {
                     if exc_rva > 0 && exc_rva + exc_sz <= size {
                         let count = exc_sz / 12;
                         pdata.reserve(count);
+                        let mut parent: HashMap<u64, u64> = HashMap::new();
                         for i in 0..count {
                             let off = exc_rva + i * 12;
                             let beg = u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as u64;
@@ -50,15 +56,40 @@ impl MappedPe {
                             let unw = u32::from_le_bytes(slice[off + 8..off + 12].try_into().unwrap()) as usize;
                             if beg < end && (end as usize) <= size {
                                 pdata.push((base + beg, base + end));
-                                if unw > 0 && unw < size {
+                                if unw > 0 && unw + 4 <= size {
                                     let flags = (slice[unw] >> 3) & 0x1f;
                                     if (flags & 0x03) != 0 {
                                         eh_funcs.insert(base + beg);
+                                    }
+                                    if (flags & 0x04) != 0 {
+                                        // UNWIND_INFO: 4 header bytes, CountOfCodes 2-byte codes
+                                        // (padded to an even count), then the parent RUNTIME_FUNCTION.
+                                        let codes = slice[unw + 2] as usize;
+                                        let co = unw + 4 + ((codes + 1) & !1) * 2;
+                                        if co + 4 <= size {
+                                            let pb = u32::from_le_bytes(slice[co..co + 4].try_into().unwrap()) as u64;
+                                            if pb != beg {
+                                                parent.insert(base + beg, base + pb);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         pdata.sort_unstable_by_key(|&(lo, _)| lo);
+                        pdata_root = pdata
+                            .iter()
+                            .map(|&(lo, _)| {
+                                let mut r = lo;
+                                for _ in 0..32 {
+                                    match parent.get(&r) {
+                                        Some(&p) => r = p,
+                                        None => break,
+                                    }
+                                }
+                                r
+                            })
+                            .collect();
                     }
                     // Find executable section bounds
                     let sec_off = opt + opt_size;
@@ -90,6 +121,7 @@ impl MappedPe {
             bytes,
             size,
             pdata,
+            pdata_root,
             eh_funcs,
             code_lo,
             code_hi,
@@ -104,6 +136,20 @@ impl MappedPe {
     #[inline]
     pub fn is_eh_entry(&self, va: u64) -> bool {
         self.eh_funcs.contains(&va)
+    }
+
+    /// Start VA of the function (all its `.pdata` chunks) that contains `va`, if any.
+    pub fn function_root(&self, va: u64) -> Option<u64> {
+        let idx = self.pdata.partition_point(|&(lo, _)| lo <= va);
+        if idx == 0 {
+            return None;
+        }
+        let (lo, hi) = self.pdata[idx - 1];
+        if va >= lo && va < hi {
+            self.pdata_root.get(idx - 1).copied()
+        } else {
+            None
+        }
     }
 
     /// Return the `.pdata` `[lo, hi)` span containing `va`, if any.
@@ -157,6 +203,14 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
         (entry, entry.saturating_add(65536).min(pe.code_hi))
     };
 
+    // Code in the other `.pdata` chunks of the same function is part of this function too:
+    // without this, every jump or fallthrough between chunks left the compiled unit (tail
+    // dispatch through the runtime, all guest registers flushed and reloaded).
+    let root = pe.function_root(entry);
+    let in_bounds = |va: u64| -> bool {
+        (va >= bound_lo && va < bound_hi) || (root.is_some() && pe.function_root(va) == root)
+    };
+
     // Scarlet Nexus has functions up to 352 KB of code (~90k instructions); 32k was not enough.
     const MAX_INSNS: usize = 262144;
     let mut instructions: BTreeMap<u64, Instruction> = BTreeMap::new();
@@ -168,7 +222,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
 
     while let Some(mut pc) = queue.pop_front() {
         while !instructions.contains_key(&pc) {
-            if pc < bound_lo || pc >= bound_hi {
+            if !in_bounds(pc) {
                 break;
             }
             if instructions.len() >= MAX_INSNS {
@@ -199,7 +253,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                         && matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16)
                     {
                         let target = ins.near_branch_target();
-                        if target >= bound_lo && target < bound_hi {
+                        if in_bounds(target) {
                             block_starts.insert(target);
                             if !instructions.contains_key(&target) {
                                 queue.push_back(target);
@@ -210,13 +264,13 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                 }
                 FlowControl::ConditionalBranch => {
                     let target = ins.near_branch_target();
-                    if target >= bound_lo && target < bound_hi {
+                    if in_bounds(target) {
                         block_starts.insert(target);
                         if !instructions.contains_key(&target) {
                             queue.push_back(target);
                         }
                     }
-                    if next_pc >= bound_lo && next_pc < bound_hi {
+                    if in_bounds(next_pc) {
                         block_starts.insert(next_pc);
                         if !instructions.contains_key(&next_pc) {
                             queue.push_back(next_pc);
@@ -226,7 +280,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                 }
                 FlowControl::Call | FlowControl::IndirectCall => {
                     // Calls return to next_pc (unless the callee doesn't return; safe to decode fallthrough).
-                    if next_pc >= bound_lo && next_pc < bound_hi {
+                    if in_bounds(next_pc) {
                         block_starts.insert(next_pc);
                         pc = next_pc;
                     } else {
@@ -237,8 +291,7 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                     // Treat single mid-function `int3` (e.g. Unity DebugBreak) as fallthrough,
                     // while stopping at multi-byte `0xCC` inter-function padding.
                     if ins.mnemonic() == iced_x86::Mnemonic::Int3
-                        && next_pc >= bound_lo
-                        && next_pc < bound_hi
+                        && in_bounds(next_pc)
                         && pe.slice_from(next_pc, 1).map(|b| b[0] != 0xCC).unwrap_or(false)
                     {
                         pc = next_pc;

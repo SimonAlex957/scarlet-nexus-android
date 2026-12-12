@@ -17,7 +17,7 @@
         android:allowNativeHeapPointerTagging="false"
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-        <profileable android:shell="true" />
+        <profileable android:shell="${profileable}" />
         <activity
             android:name=".Launcher"
             android:exported="true"

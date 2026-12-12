@@ -76,10 +76,36 @@ The full list is produced by the analysis scripts (not in this repo, since it is
 - More missing imports found while playing: `_beginthreadex`/`_endthreadex`, `exp2f`,
   `__stdio_common_vsscanf`, `_fpclass`, `wcsnlen`, `_wgetenv`.
 
+## v0.2: start-up and CPU time
+
+Measured in the open-world hub on an AYN Thor (render thread ~93% busy, game thread ~86%, GPU ~45%).
+
+- **Start-up from an SD card.** Unreal probes about 5,800 config and plugin files at start, 4,800 of them
+  missing. Each missing-file lookup through Android's FUSE layer and the case-insensitive path search took
+  ~4.7 ms: 27 s of a normal boot, over 80 s on a slow day. The game folder is read-only, so the runtime
+  indexes it once in memory (~450 ms) and answers lookups from the index (`runtime/src/k32_file.c`; any
+  write under the folder turns it off). Entry point to renderer: 28 s → 2.9 s.
+- **Code table.** 1M slots instead of 256K: a quarter of lookups missed the home slot and 1.3% of functions
+  fell into a locked overflow map on every call (`jit/src/arena.rs`). About 10% in heavy scenes.
+- **Whole functions.** MSVC splits about 32,000 of the executable's functions into up to 30 `.pdata`
+  chunks (`UNW_FLAG_CHAININFO`), many of them hot. The JIT compiled each chunk separately, so every jump
+  between chunks was a tail dispatch through the runtime with all guest registers stored and reloaded. A
+  compiled unit now covers every chunk of its function (`jit/src/decoder.rs`): 148K → 118K units, tail
+  dispatch 4.3% → 0.8% of the game thread, hub 35.2 → 32.0 ms per frame.
+- **Call sites.** A guest call probes the code table inline and calls compiled code directly; error exits
+  share one cold block per function and the slow paths sit after the hot code (−9.5% code size). `LOCK`
+  instructions, `XADD` and `CMPXCHG` are inline atomics (LSE where the CPU has it). The Cranelift verifier no longer runs in
+  production (about 15% of compile time).
+- **Thread placement.** Android's scheduler kept the render and game threads off the prime core. The
+  runtime pins the busiest thread to the fastest cores and the next two to the big cluster, and moves them
+  back when another process holds the prime core (`runtime/src/core.c`). While testing, a stuck Wi-Fi
+  scan thread in Android's system server spent ~70% of the prime core and cut the hub to ~20 fps; a reboot
+  cleared it.
+
 ## Next
 
-- Measure the effect of the `_setjmp` change in heavy scenes, then the next profiler hot spots (JIT call
-  bookkeeping `nt_finish_call` / `se_jit_call_nt_*`, about 5–8% of the game thread).
+- Fewer guest-register stores and reloads around calls; `switch` jump tables inside a compiled unit
+  instead of tail dispatch; LSE atomics in the native code (DXVK, runtime).
 - Missing imports still logged: `WinHttpGetDefaultProxyConfiguration`, `CertOpenSystemStoreW`,
   `ImmGetProperty`, Media Foundation (video playback).
 - A launcher option to pick a driver package instead of copying it to `files/driver/`.

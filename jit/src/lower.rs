@@ -143,6 +143,11 @@ fn compute_function_usage(
             Mnemonic::Sahf => {
                 used_gprs |= 1 << 0;
             }
+            Mnemonic::Cmpxchg => {
+                // the accumulator is compared and, on a mismatch, written (inline CAS)
+                used_gprs |= 1 << 0;
+                written_gprs |= 1 << 0;
+            }
             Mnemonic::Jrcxz | Mnemonic::Jecxz => {
                 used_gprs |= 1 << 1;
             }
@@ -216,6 +221,38 @@ fn strict_arm_tso_enabled() -> bool {
             .map(|v| v == "1")
             .unwrap_or(false)
     })
+}
+
+fn env_switch(name: &str, default: bool) -> bool {
+    std::env::var(name).map(|v| v != "0").unwrap_or(default)
+}
+
+/// Guest calls probe the code table inline and call compiled code directly
+/// (`Lowerer::emit_nt_call_inline`). `W64_JIT_INLINE_CALLS=0` emits helper calls only.
+/// Both forms are correct with either setting, so cached code from either works.
+pub(crate) fn inline_calls_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch("W64_JIT_INLINE_CALLS", true))
+}
+
+/// `LOCK` read-modify-writes, XADD and CMPXCHG as inline atomics. `W64_JIT_INLINE_ATOMICS=0`
+/// goes back to the `se_jit_lock_*` helpers.
+pub(crate) fn inline_atomics_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch("W64_JIT_INLINE_ATOMICS", true))
+}
+
+/// Whether the JIT emits ARMv8.1 LSE atomics (`LDADDAL`, `CASAL`, ...): only when this CPU has
+/// them; otherwise Cranelift emits exclusive load/store loops. Part of the code cache version.
+pub(crate) fn host_has_lse() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("lse")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
 }
 
 /// Exact CFG backwards liveness pass for arithmetic RFLAGS (`CF|PF|AF|ZF|SF|OF`).
@@ -603,6 +640,12 @@ fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
         // `is_pic = false` keeps internal branches PC-relative while emitting exact
         // `Reloc::Abs8` 8-byte helper slots for colocated=false symbols (ASLR-safe disk cache).
         fb.set("is_pic", "false").unwrap();
+        // The IR verifier only re-checks our own lowering and took ~15% of every lazy compile
+        // (first boot, each newly reached area). It does not change the code, so the cache
+        // stays valid either way. W64_JIT_VERIFY=1 turns it back on for debugging.
+        if !env_switch("W64_JIT_VERIFY", false) {
+            fb.set("enable_verifier", "false").unwrap();
+        }
         #[allow(unused_mut)]
         let mut isa_builder = cranelift_codegen::isa::lookup(target_lexicon::Triple::host())
             .expect("unsupported host arch");
@@ -610,6 +653,9 @@ fn host_isa() -> &'static dyn cranelift_codegen::isa::TargetIsa {
         {
             let _ = isa_builder.enable("has_sse41");
             let _ = isa_builder.enable("has_popcnt");
+        }
+        if host_has_lse() {
+            let _ = isa_builder.enable("has_lse");
         }
         let flags = settings::Flags::new(fb);
         isa_builder
@@ -677,6 +723,9 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) af: Variable,
     pub(crate) df: Variable,
     pub(crate) blocks: HashMap<u64, Block>,
+    /// Shared cold `return rc` block (one I32 param) for error exits after helper and guest
+    /// calls, so call sites do not each carry a copy of the epilogue.
+    pub(crate) exit_blk: Block,
     pub(crate) identity_mem: bool,
     pub(crate) arm_tso: bool,
     pub(crate) cur_live_flags: u32,
@@ -1339,7 +1388,122 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.ins().return_(&[rc]);
     }
 
-    pub(crate) fn emit_call_ex(&mut self, target: Value, resume_pc: u64, direct_code_call: bool) {
+    /// Guest CALL from identity-mapped code without a helper round trip when it can: probe the
+    /// target's home slot in the code table inline (the slot offset is a constant for direct
+    /// calls); on a hit for a function without an EH handler, push the return address, count the
+    /// call depth and call the compiled code directly. Everything else - misses, EH functions,
+    /// HLE/COM targets, depth limit, a pending error - takes the helper, which does the same
+    /// work plus lookup/compile/dispatch. Callees that end in a tail jump or return elsewhere
+    /// finish in `se_jit_call_nt_finish`, exactly as the helpers finish them.
+    fn emit_nt_call_inline(&mut self, target: Value, const_target: Option<u64>, res: Value, helper: HelperId) -> Value {
+        use crate::arena::{code_table_home, CODE_TABLE_BITS, CODE_TABLE_HASH_MUL, SLOT_BYTES};
+        // Written as a chain of single-condition branches (cmp/tbnz/cbz + branch each) rather
+        // than combined booleans, which lowered to long cset/and sequences; the helper and
+        // finish paths are cold blocks, laid out after the function's hot code.
+        let mf = mf_trusted();
+        let base = self.helper_ptr(HelperId::CodeTable);
+        let slot = match const_target {
+            Some(t) => self.b.ins().iadd_imm(base, (code_table_home(t) * SLOT_BYTES) as i64),
+            None => {
+                let h = self.b.ins().imul_imm(target, CODE_TABLE_HASH_MUL as i64);
+                let h = self.b.ins().ushr_imm(h, (64 - CODE_TABLE_BITS) as i64);
+                let off = self.b.ins().ishl_imm(h, SLOT_BYTES.trailing_zeros() as i64);
+                self.b.ins().iadd(base, off)
+            }
+        };
+        let key = self.b.ins().load(types::I64, mf, slot, 0);
+        let fp = self.b.ins().load(types::I64, mf, slot, 8);
+
+        let key_blk = self.b.create_block();
+        let tag_blk = self.b.create_block();
+        let err_blk = self.b.create_block();
+        let depth_blk = self.b.create_block();
+        let call_blk = self.b.create_block();
+        let back_blk = self.b.create_block();
+        let finish_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let done_blk = self.b.create_block();
+        self.b.append_block_param(done_blk, types::I32);
+        self.b.set_cold_block(finish_blk);
+        self.b.set_cold_block(slow_blk);
+
+        // the home slot holds this target
+        let hit_key = self.b.ins().icmp(IntCC::Equal, key, target);
+        self.b.ins().brif(hit_key, key_blk, &[], slow_blk, &[]);
+        // compiled (fp != 0) and without an EH handler (tag bit 0 clear)
+        self.b.switch_to_block(key_blk);
+        self.b.seal_block(key_blk);
+        let tag = self.b.ins().band_imm(fp, 1);
+        self.b.ins().brif(tag, slow_blk, &[], tag_blk, &[]);
+        self.b.switch_to_block(tag_blk);
+        self.b.seal_block(tag_blk);
+        self.b.ins().brif(fp, err_blk, &[], slow_blk, &[]);
+        // no pending error
+        self.b.switch_to_block(err_blk);
+        self.b.seal_block(err_blk);
+        let err = self.b.ins().load(types::I32, mf, self.cpu, 440);
+        self.b.ins().brif(err, slow_blk, &[], depth_blk, &[]);
+        // call depth (u32 at 456) under the limit (u32 at 460): one 64-bit load
+        self.b.switch_to_block(depth_blk);
+        self.b.seal_block(depth_blk);
+        let dl = self.b.ins().load(types::I64, mf, self.cpu, 456);
+        let depth = self.b.ins().ireduce(types::I32, dl);
+        let limit64 = self.b.ins().ushr_imm(dl, 32);
+        let limit = self.b.ins().ireduce(types::I32, limit64);
+        let too_deep = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, depth, limit);
+        self.b.ins().brif(too_deep, slow_blk, &[], call_blk, &[]);
+
+        // push the return address, depth + 1, call
+        self.b.switch_to_block(call_blk);
+        self.b.seal_block(call_blk);
+        let rsp = self.b.ins().load(types::I64, mf, self.cpu, 32);
+        let nrsp = self.b.ins().iadd_imm(rsp, -8);
+        self.b.ins().store(mf, nrsp, self.cpu, 32);
+        self.b.ins().store(MachMemFlags::new(), res, nrsp, 0);
+        let d1 = self.b.ins().iadd_imm(depth, 1);
+        self.b.ins().store(mf, d1, self.cpu, 456);
+        let call = self.b.ins().call_indirect(self.sig_cpu_i32, fp, &[self.cpu]);
+        let rc = self.b.inst_results(call)[0];
+        let rip_blk = self.b.create_block();
+        self.b.ins().brif(rc, finish_blk, &[], rip_blk, &[]);
+        self.b.switch_to_block(rip_blk);
+        self.b.seal_block(rip_blk);
+        let rip = self.b.ins().load(types::I64, mf, self.cpu, 128);
+        let at_resume = self.b.ins().icmp(IntCC::Equal, rip, res);
+        self.b.ins().brif(at_resume, back_blk, &[], finish_blk, &[]);
+
+        // plain return to resume: depth - 1
+        self.b.switch_to_block(back_blk);
+        self.b.seal_block(back_blk);
+        let d = self.b.ins().load(types::I32, mf, self.cpu, 456);
+        let d0 = self.b.ins().iadd_imm(d, -1);
+        self.b.ins().store(mf, d0, self.cpu, 456);
+        let ok = self.b.ins().iconst(types::I32, SE_OK as i64);
+        self.b.ins().jump(done_blk, &[ok.into()]);
+
+        // tail jump pending, error, or returned elsewhere
+        self.b.switch_to_block(finish_blk);
+        self.b.seal_block(finish_blk);
+        let fin = self.helper_ptr(HelperId::CallNtFinish);
+        let rc64 = self.b.ins().uextend(types::I64, rc);
+        let call = self.b.ins().call_indirect(self.sig_call_guest, fin, &[self.cpu, rc64, res]);
+        let rc2 = self.b.inst_results(call)[0];
+        self.b.ins().jump(done_blk, &[rc2.into()]);
+
+        // the helper does it all
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        let fn_addr = self.helper_ptr(helper);
+        let call = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
+        let rc3 = self.b.inst_results(call)[0];
+        self.b.ins().jump(done_blk, &[rc3.into()]);
+
+        self.b.switch_to_block(done_blk);
+        self.b.seal_block(done_blk);
+        self.b.block_params(done_blk)[0]
+    }
+
+    pub(crate) fn emit_call_ex(&mut self, target: Value, const_target: Option<u64>, resume_pc: u64, direct_code_call: bool) {
         self.flush_state_for_call_or_ret();
         let id = if self.identity_mem {
             if direct_code_call {
@@ -1350,17 +1514,16 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         } else {
             HelperId::CallGuest
         };
-        let fn_addr = self.helper_ptr(id);
         let res = self.b.ins().iconst(types::I64, resume_pc as i64);
-        let call = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
-        let rc = self.b.inst_results(call)[0];
+        let rc = if self.identity_mem && inline_calls_enabled() {
+            self.emit_nt_call_inline(target, if direct_code_call { const_target } else { None }, res, id)
+        } else {
+            let fn_addr = self.helper_ptr(id);
+            let call = self.b.ins().call_indirect(self.sig_call_guest, fn_addr, &[self.cpu, target, res]);
+            self.b.inst_results(call)[0]
+        };
         let ok_blk = self.b.create_block();
-        let err_blk = self.b.create_block();
-        let is_ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
-        self.b.ins().brif(is_ok, ok_blk, &[], err_blk, &[]);
-        self.b.switch_to_block(err_blk);
-        self.b.ins().return_(&[rc]);
-        self.b.seal_block(err_blk);
+        self.b.ins().brif(rc, self.exit_blk, &[rc.into()], ok_blk, &[]);
         self.b.switch_to_block(ok_blk);
         self.b.seal_block(ok_blk);
         let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
@@ -1376,6 +1539,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let need_poll = self.b.ins().icmp_imm(IntCC::Equal, m, 0);
         let poll_blk = self.b.create_block();
         let cont_blk = self.b.create_block();
+        self.b.set_cold_block(poll_blk);
         self.b.ins().brif(need_poll, poll_blk, &[], cont_blk, &[]);
         self.b.switch_to_block(poll_blk);
         self.flush_state_to_cpu();
@@ -1384,13 +1548,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         let zero = self.b.ins().iconst(types::I64, 0);
         let call = self.b.ins().call_indirect(self.sig_poll, fn_addr, &[self.cpu, zero]);
         let rc = self.b.inst_results(call)[0];
-        let ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
-        let err_blk = self.b.create_block();
-        self.b.ins().brif(ok, cont_blk, &[], err_blk, &[]);
+        self.b.ins().brif(rc, self.exit_blk, &[rc.into()], cont_blk, &[]);
         self.b.seal_block(poll_blk);
-        self.b.switch_to_block(err_blk);
-        self.b.ins().return_(&[rc]);
-        self.b.seal_block(err_blk);
         self.b.switch_to_block(cont_blk);
         self.b.seal_block(cont_blk);
     }
@@ -1430,7 +1589,78 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    fn atomic_ty(width: u32) -> types::Type {
+        match width {
+            1 => types::I8,
+            2 => types::I16,
+            4 => types::I32,
+            _ => types::I64,
+        }
+    }
+
+    fn narrow_to(&mut self, v: Value, ty: types::Type) -> Value {
+        if ty == types::I64 { v } else { self.b.ins().ireduce(ty, v) }
+    }
+
+    fn widen_from(&mut self, v: Value, ty: types::Type) -> Value {
+        if ty == types::I64 { v } else { self.b.ins().uextend(types::I64, v) }
+    }
+
+    /// `LOCK op [mem]` on identity-mapped memory as one inline atomic (LSE when the CPU has it,
+    /// else an exclusive-load/store loop) with the flags computed from the old value, instead of
+    /// spilling every guest register around a helper call. Same results and flags as
+    /// `se_jit_lock_rmw`: op 0=ADD 1=SUB 2=AND 3=OR 4=XOR 5=INC 6=DEC 7=XCHG 8=BTS 9=BTR 10=BTC.
+    fn emit_lock_rmw_inline(&mut self, addr: Value, rhs: Value, width: u32, op_code: u32) -> Value {
+        use cranelift_codegen::ir::AtomicRmwOp as A;
+        let ty = Self::atomic_ty(width);
+        let one = self.b.ins().iconst(types::I64, 1);
+        let bit = if (8..=10).contains(&op_code) { Some(self.b.ins().band_imm(rhs, (width * 8 - 1) as i64)) } else { None };
+        let (aop, operand) = match op_code {
+            0 => (A::Add, rhs),
+            1 => (A::Sub, rhs),
+            2 => (A::And, rhs),
+            3 => (A::Or, rhs),
+            4 => (A::Xor, rhs),
+            5 => (A::Add, one),
+            6 => (A::Sub, one),
+            7 => (A::Xchg, rhs),
+            _ => {
+                let mask = self.b.ins().ishl(one, bit.unwrap());
+                match op_code {
+                    8 => (A::Or, mask),
+                    9 => (A::And, self.b.ins().bnot(mask)),
+                    _ => (A::Xor, mask),
+                }
+            }
+        };
+        let opn = self.narrow_to(operand, ty);
+        let old_n = self.b.ins().atomic_rmw(ty, MachMemFlags::new(), aop, addr, opn);
+        let old = self.widen_from(old_n, ty);
+        match op_code {
+            0 => { let r = self.b.ins().iadd(old, rhs); self.set_add_flags(old, rhs, r, width, true); }
+            1 => { let r = self.b.ins().isub(old, rhs); self.set_sub_flags(old, rhs, r, width, true); }
+            2 => { let r = self.b.ins().band(old, rhs); self.set_logic_flags(r, width); }
+            3 => { let r = self.b.ins().bor(old, rhs); self.set_logic_flags(r, width); }
+            4 => { let r = self.b.ins().bxor(old, rhs); self.set_logic_flags(r, width); }
+            5 => { let r = self.b.ins().iadd(old, one); self.set_add_flags(old, one, r, width, false); }
+            6 => { let r = self.b.ins().isub(old, one); self.set_sub_flags(old, one, r, width, false); }
+            7 => {}
+            _ => {
+                if (self.cur_live_flags & RflagsBits::CF) != 0 {
+                    let sh = self.b.ins().ushr(old, bit.unwrap());
+                    let cf1 = self.b.ins().band_imm(sh, 1);
+                    let cf8 = self.b.ins().ireduce(types::I8, cf1);
+                    self.b.def_var(self.cf, cf8);
+                }
+            }
+        }
+        old
+    }
+
     fn emit_lock_rmw(&mut self, addr: Value, rhs: Value, width: u32, op_code: u32) -> Value {
+        if self.identity_mem && inline_atomics_enabled() && op_code <= 10 {
+            return self.emit_lock_rmw_inline(addr, rhs, width, op_code);
+        }
         self.flush_state_to_cpu();
         let fn_addr = self.helper_ptr(HelperId::LockRmw);
         let packed = (width & 0xff) | if self.identity_mem { 0x100 } else { 0 } | (op_code << 16);
@@ -1893,12 +2123,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let call = self.b.ins().call_indirect(self.sig_idiv, fn_addr, &[self.cpu, den, sz, sgn]);
                 let rc = self.b.inst_results(call)[0];
                 let ok_blk = self.b.create_block();
-                let err_blk = self.b.create_block();
-                let is_ok = self.b.ins().icmp_imm(IntCC::Equal, rc, SE_OK as i64);
-                self.b.ins().brif(is_ok, ok_blk, &[], err_blk, &[]);
-                self.b.switch_to_block(err_blk);
-                self.b.ins().return_(&[rc]);
-                self.b.seal_block(err_blk);
+                self.b.ins().brif(rc, self.exit_blk, &[rc.into()], ok_blk, &[]);
                 self.b.switch_to_block(ok_blk);
                 self.b.seal_block(ok_blk);
                 self.load_state_from_cpu();
@@ -2178,10 +2403,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 if matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
                     let t = ins.near_branch_target();
                     let tv = self.b.ins().iconst(types::I64, t as i64);
-                    self.emit_call_ex(tv, next_pc, (0x14000_0000..0x20000_0000).contains(&t));
+                    self.emit_call_ex(tv, Some(t), next_pc, (0x14000_0000..0x20000_0000).contains(&t));
                 } else {
                     let tv = self.read_op(ins, 0, 8);
-                    self.emit_call_ex(tv, next_pc, false);
+                    self.emit_call_ex(tv, None, next_pc, false);
                 }
                 return Ok(false);
             }
@@ -2199,6 +2424,31 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 return Ok(true);
             }
 
+            Mnemonic::Cmpxchg if self.identity_mem && inline_atomics_enabled() && ins.op0_kind() == OpKind::Memory => {
+                // inline CAS, same results as se_jit_lock_cmpxchg: ZF = exchanged; on a mismatch
+                // the accumulator gets the memory value (32-bit zero-extends, 8/16-bit merge).
+                let w = self.op_size(ins, 0);
+                let ty = Self::atomic_ty(w);
+                let addr = self.effective_addr(ins);
+                let desired = self.read_op(ins, 1, w);
+                let rax = self.b.use_var(self.regs[0]);
+                let exp_n = self.narrow_to(rax, ty);
+                let des_n = self.narrow_to(desired, ty);
+                let old_n = self.b.ins().atomic_cas(MachMemFlags::new(), addr, exp_n, des_n);
+                let eq = self.b.ins().icmp(IntCC::Equal, old_n, exp_n);
+                let old = self.widen_from(old_n, ty);
+                let loaded = match w {
+                    8 | 4 => old,
+                    _ => {
+                        let keep = self.b.ins().band_imm(rax, if w == 2 { !0xffffi64 } else { !0xffi64 });
+                        self.b.ins().bor(keep, old)
+                    }
+                };
+                let new_rax = self.b.ins().select(eq, rax, loaded);
+                self.b.def_var(self.regs[0], new_rax);
+                self.b.def_var(self.zf, eq);
+                return Ok(false);
+            }
             Mnemonic::Cmpxchg => {
                 let w = self.op_size(ins, 0);
                 let addr = self.effective_addr(ins);
@@ -2211,6 +2461,19 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 self.load_state_from_cpu();
                 let zf8 = self.b.ins().ireduce(types::I8, ok);
                 self.b.def_var(self.zf, zf8);
+                return Ok(false);
+            }
+            Mnemonic::Xadd if self.identity_mem && inline_atomics_enabled() && ins.op0_kind() == OpKind::Memory => {
+                let w = self.op_size(ins, 0);
+                let ty = Self::atomic_ty(w);
+                let addr = self.effective_addr(ins);
+                let addend = self.read_op(ins, 1, w);
+                let add_n = self.narrow_to(addend, ty);
+                let old_n = self.b.ins().atomic_rmw(ty, MachMemFlags::new(), cranelift_codegen::ir::AtomicRmwOp::Add, addr, add_n);
+                let old = self.widen_from(old_n, ty);
+                self.write_op(ins, 1, old, w);
+                let sum = self.b.ins().iadd(old, addend);
+                self.set_add_flags(old, addend, sum, w, true);
                 return Ok(false);
             }
             Mnemonic::Xadd => {
@@ -3246,6 +3509,10 @@ pub fn compile_function_for_isa(
         let sig_x87_4 = mk_sig(&mut b, &[types::I64, types::I32, types::I64, types::I32], Some(types::I32));
         let sig_unsupported = mk_sig(&mut b, &[types::I64, types::I64, types::I32], Some(types::I32));
 
+        let exit_blk = b.create_block();
+        b.append_block_param(exit_blk, types::I32);
+        b.set_cold_block(exit_blk);
+
         let mut blocks = HashMap::with_capacity(decoded.block_starts.len());
         for &start in &decoded.block_starts {
             if decoded.instructions.contains_key(&start) {
@@ -3265,6 +3532,7 @@ pub fn compile_function_for_isa(
             af,
             df,
             blocks,
+            exit_blk,
             identity_mem,
             arm_tso,
             cur_live_flags: ALL_ARITH_FLAGS,
@@ -3335,6 +3603,9 @@ pub fn compile_function_for_isa(
             }
         }
 
+        lower.b.switch_to_block(exit_blk);
+        let rc = lower.b.block_params(exit_blk)[0];
+        lower.b.ins().return_(&[rc]);
         lower.b.seal_all_blocks();
         drop(lower);
         b.finalize(isa.frontend_config());

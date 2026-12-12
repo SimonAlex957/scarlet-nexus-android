@@ -888,6 +888,241 @@ static long long task_cpu(int ktid, char *comm, size_t csz)
     return (long long)(ut + st);
 }
 
+/* ---- hot thread placement (on by default, W64_PIN=0 turns it off) ----
+ * Android's scheduler kept the game's busiest threads (render, game) on the mid cores, at times on
+ * a little core, while the prime core ran other work. Once a second this thread measures every
+ * thread of the process and pins the busiest: a thread at >= 50% of a core gets the fastest cores,
+ * the next two at >= 40% the second-fastest cluster, and while the fastest cores are held every
+ * other thread of the process may use any core but those. A holder keeps them until it drops
+ * below 35% or another thread is 10 points busier for 3 seconds in a row.
+ * Another process can be busy on the fastest cores too (seen: a spinning system service); then a
+ * holder waits for its core instead of running, which costs more than the faster core gains. When
+ * a holder spends over 10% of two passes in a row runnable but waiting, the holders move to the
+ * mid cores and the rest of the process may use every core again, for 30 s, doubling up to 8 min
+ * while the contention lasts.
+ * Android resets affinity when it moves the app between cpusets (background and back), so the
+ * masks are checked and reapplied each pass. On Android the property debug.snport.pin (0 or 1)
+ * switches placement at run time, for A/B tests in one scene. */
+#include <dirent.h>
+#include <sched.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+#define PIN_MAX 512
+enum { PIN_ALL, PIN_FAST, PIN_MID, PIN_REST };
+static long cpu_max_khz(int cpu)
+{
+    char p[96];
+    long f = 0;
+    snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+    FILE *fp = fopen(p, "r");
+    if (fp) { if (fscanf(fp, "%ld", &f) != 1) f = 0; fclose(fp); }
+    return f;
+}
+/* time a host thread spent runnable but waiting for a cpu, in ns; -1 if unknown */
+static long long task_wait_ns(int ktid)
+{
+    char p[64];
+    unsigned long long run = 0, wait = 0;
+    snprintf(p, sizeof p, "/proc/self/task/%d/schedstat", ktid);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    int ok = fscanf(f, "%llu %llu", &run, &wait) == 2;
+    fclose(f);
+    return ok ? (long long)wait : -1;
+}
+static void cpuset_str(const cpu_set_t *s, int ncpu, char *b, size_t n)
+{
+    size_t o = 0;
+    b[0] = 0;
+    for (int i = 0; i < ncpu && o + 8 < n; i++) {
+        if (!CPU_ISSET(i, s)) continue;
+        int j = i;
+        while (j + 1 < ncpu && CPU_ISSET(j + 1, s)) j++;
+        o += (size_t)snprintf(b + o, n - o, o ? ",%d" : "%d", i);
+        if (j > i) o += (size_t)snprintf(b + o, n - o, "-%d", j);
+        i = j;
+    }
+}
+/* run-time switch: 1 on, 0 off, -1 not set */
+static int pin_prop(void)
+{
+#ifdef __ANDROID__
+    char v[PROP_VALUE_MAX] = "";
+    if (__system_property_get("debug.snport.pin", v) > 0) return v[0] != '0';
+#endif
+    return -1;
+}
+static void *placer(void *arg)
+{
+    (void)arg;
+    int ncpu = (int)sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu > CPU_SETSIZE) ncpu = CPU_SETSIZE;
+    if (ncpu < 2) return NULL;
+    static long fr[CPU_SETSIZE];
+    long f1 = 0, f2 = 0;
+    for (int i = 0; i < ncpu; i++) { fr[i] = cpu_max_khz(i); if (fr[i] > f1) f1 = fr[i]; }
+    for (int i = 0; i < ncpu; i++) if (fr[i] < f1 && fr[i] > f2) f2 = fr[i];
+    cpu_set_t set[4];
+    for (int k = 0; k < 4; k++) CPU_ZERO(&set[k]);
+    for (int i = 0; i < ncpu; i++) {
+        CPU_SET(i, &set[PIN_ALL]);
+        CPU_SET(i, fr[i] == f1 ? &set[PIN_FAST] : &set[PIN_REST]);
+        if (fr[i] == f2) CPU_SET(i, &set[PIN_MID]);
+    }
+    int nfast = CPU_COUNT(&set[PIN_FAST]);
+    if (!f1 || !f2 || nfast * 2 > ncpu) {
+        w64_log("[pin] no separate fast cores (%d cpus, top %ld kHz): thread placement off", ncpu, f1);
+        return NULL;
+    }
+    char sf[64], sm[64], sr[64];
+    cpuset_str(&set[PIN_FAST], ncpu, sf, sizeof sf);
+    cpuset_str(&set[PIN_MID], ncpu, sm, sizeof sm);
+    cpuset_str(&set[PIN_REST], ncpu, sr, sizeof sr);
+    w64_log("[pin] thread placement on: fast cpus %s (%ld MHz), mid %s (%ld MHz), others use %s",
+            sf, f1 / 1000, sm, f2 / 1000, sr);
+
+    static struct { int tid, cls, pinned, seen; long long prev, pwait; double use; char comm[20]; } th[PIN_MAX];
+    int nth = 0, hold[CPU_SETSIZE], nhold = 0, chal = 0, chal_n = 0, waited = 0, calm = 0, enabled = 1;
+    uint64_t fast_off_until = 0, backoff = 30;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    uint64_t last = w64_now_ns();
+    for (;;) {
+        sleep(1);
+        uint64_t now = w64_now_ns();
+        double secs = (double)(now - last) / 1e9;
+        last = now;
+        if (secs <= 0) continue;
+        int pp = pin_prop();
+        if (pp >= 0 && pp != enabled) {
+            enabled = pp;
+            w64_log("[pin] placement %s (debug.snport.pin)", enabled ? "on" : "off");
+        }
+
+        /* measure */
+        for (int i = 0; i < nth; i++) th[i].seen = 0;
+        DIR *d = opendir("/proc/self/task");
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            int tid = atoi(e->d_name);
+            if (tid <= 0) continue;
+            char comm[20];
+            long long c = task_cpu(tid, comm, sizeof comm);
+            if (c < 0) continue;
+            int k = -1;
+            for (int i = 0; i < nth && k < 0; i++) if (th[i].tid == tid) k = i;
+            if (k < 0) {
+                if (nth >= PIN_MAX) continue;
+                k = nth++;
+                memset(&th[k], 0, sizeof th[k]);
+                th[k].tid = tid; th[k].prev = c; th[k].pwait = -1;
+            } else {
+                th[k].use = 100.0 * (double)(c - th[k].prev) / (double)hz / secs;
+                th[k].prev = c;
+            }
+            memcpy(th[k].comm, comm, sizeof comm);
+            th[k].seen = 1;
+        }
+        closedir(d);
+        int w = 0;
+        for (int i = 0; i < nth; i++) if (th[i].seen) th[w++] = th[i];
+        nth = w;
+#define PIN_FIND(t) ({ int _k = -1; for (int _i = 0; _i < nth && _k < 0; _i++) if (th[_i].tid == (t)) _k = _i; _k; })
+
+        /* choose the holders of the fast cores */
+        int nh = 0;
+        for (int h = 0; h < nhold; h++) {
+            int k = PIN_FIND(hold[h]);
+            if (k >= 0 && th[k].use >= 35.0) hold[nh++] = hold[h];
+            else w64_log("[pin] tid %d '%s' leaves the fast cores (%.0f%%)", hold[h], k >= 0 ? th[k].comm : "gone", k >= 0 ? th[k].use : 0.0);
+        }
+        nhold = nh;
+        for (;;) {
+            int best = -1;
+            for (int i = 0; i < nth; i++) {
+                int held = 0;
+                for (int h = 0; h < nhold && !held; h++) held = hold[h] == th[i].tid;
+                if (!held && (best < 0 || th[i].use > th[best].use)) best = i;
+            }
+            if (best < 0 || th[best].use < 50.0) { chal_n = 0; break; }
+            if (nhold < nfast) {
+                hold[nhold++] = th[best].tid;
+                th[best].pwait = -1;
+                w64_log("[pin] tid %d '%s' gets the fast cores (%.0f%%)", th[best].tid, th[best].comm, th[best].use);
+                continue;
+            }
+            int weak = 0;
+            for (int h = 1; h < nhold; h++) if (th[PIN_FIND(hold[h])].use < th[PIN_FIND(hold[weak])].use) weak = h;
+            int kw = PIN_FIND(hold[weak]);
+            if (th[best].use > th[kw].use + 10.0) {
+                if (chal == th[best].tid) chal_n++; else { chal = th[best].tid; chal_n = 1; }
+                if (chal_n >= 3) {
+                    w64_log("[pin] tid %d '%s' (%.0f%%) takes the fast cores from tid %d (%.0f%%)", th[best].tid, th[best].comm,
+                            th[best].use, th[kw].tid, th[kw].use);
+                    hold[weak] = th[best].tid;
+                    th[best].pwait = -1;
+                    chal_n = 0;
+                }
+            } else chal_n = 0;
+            break;
+        }
+
+        /* is another process busy on the fast cores? (holders runnable but not running) */
+        int fast_on = enabled && now >= fast_off_until;
+        if (fast_on && nhold) {
+            double worst = 0;
+            for (int h = 0; h < nhold; h++) {
+                int k = PIN_FIND(hold[h]);
+                long long wt = task_wait_ns(hold[h]);
+                if (th[k].cls == PIN_FAST && th[k].pwait >= 0 && wt >= 0) {
+                    double f = (double)(wt - th[k].pwait) / (secs * 1e9);
+                    if (f > worst) worst = f;
+                }
+                th[k].pwait = wt;
+            }
+            waited = worst > 0.10 ? waited + 1 : 0;
+            if (waited >= 2) {
+                w64_log("[pin] fast cores contested (holder waited %.0f%% of the last second): mid cores for %llu s",
+                        100.0 * worst, (unsigned long long)backoff);
+                fast_off_until = now + backoff * 1000000000ull;
+                if (backoff < 480) backoff *= 2;
+                waited = 0;
+                calm = 0;
+                fast_on = 0;
+            } else if (worst < 0.03 && backoff > 30 && waited == 0) {
+                if (++calm >= 120) { backoff = 30; calm = 0; }     /* two quiet minutes on the fast cores */
+            }
+        }
+        if (!fast_on) for (int h = 0; h < nhold; h++) { int k = PIN_FIND(hold[h]); if (k >= 0) th[k].pwait = -1; }
+
+        /* classes: holders fast, the next two busy threads mid, the rest anything but the fast cores;
+         * with the fast cores off: holders and the next two mid, the rest anything */
+        int m[2] = { -1, -1 };
+        for (int i = 0; i < nth; i++) {
+            int held = 0;
+            for (int h = 0; h < nhold && !held; h++) held = hold[h] == th[i].tid;
+            if (!enabled) { th[i].cls = PIN_ALL; continue; }
+            th[i].cls = held ? (fast_on ? PIN_FAST : PIN_MID) : (nhold && fast_on) ? PIN_REST : PIN_ALL;
+            if (held || th[i].use < 40.0) continue;
+            if (m[0] < 0 || th[i].use > th[m[0]].use) { m[1] = m[0]; m[0] = i; }
+            else if (m[1] < 0 || th[i].use > th[m[1]].use) m[1] = i;
+        }
+        for (int j = 0; j < 2; j++) if (m[j] >= 0) th[m[j]].cls = PIN_MID;
+        for (int i = 0; i < nth; i++) {
+            int cls = th[i].cls;
+            if (cls == PIN_ALL && !th[i].pinned) continue;      /* never touched: leave it to the scheduler */
+            cpu_set_t cur;
+            CPU_ZERO(&cur);
+            if (sched_getaffinity(th[i].tid, sizeof cur, &cur) == 0 && CPU_EQUAL(&cur, &set[cls])) continue;
+            if (sched_setaffinity(th[i].tid, sizeof set[cls], &set[cls]) == 0) th[i].pinned = cls != PIN_ALL;
+        }
+#undef PIN_FIND
+    }
+    return NULL;
+}
+
 static void *profiler(void *arg)
 {
     (void)arg;
@@ -1053,6 +1288,8 @@ static void *profiler(void *arg)
 int w64_run_entry(void)
 {
     if (getenv("W64_PROF")) { pthread_t th; pthread_create(&th, NULL, profiler, NULL); }
+    const char *pin = getenv("W64_PIN");
+    if (!pin || strcmp(pin, "0")) { pthread_t th; pthread_create(&th, NULL, placer, NULL); }
     if (getenv("W64_WATCH")) { pthread_t th; pthread_create(&th, NULL, watchdog, (void *)(intptr_t)atoi(getenv("W64_WATCH"))); }
     CPU *c = calloc(1, sizeof(CPU));
     w64_thread_attach(c);

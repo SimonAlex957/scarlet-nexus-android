@@ -44,9 +44,15 @@ pub enum HelperId {
     X87Op = 19,
     Unsupported = 20,
     CallNtDirect = 21,
+    /// Not a function: the code table's slot array, which call sites probe inline.
+    CodeTable = 22,
+    CallNtFinish = 23,
 }
 
-pub const HELPER_COUNT: usize = 22;
+pub const HELPER_COUNT: usize = 24;
+
+/// `CodeTable::slots_base()` of the engine's table, set once when the engine is created.
+pub static CODE_TABLE_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Resolve a `HelperId` to its current process virtual address (ASLR-safe across runs).
 pub fn helper_address(id: u16) -> Option<u64> {
@@ -74,6 +80,11 @@ pub fn helper_address(id: u16) -> Option<u64> {
         19 => se_jit_x87_op as *const () as usize,
         20 => se_jit_unsupported as *const () as usize,
         21 => se_jit_call_nt_direct as *const () as usize,
+        22 => match CODE_TABLE_BASE.load(Ordering::Acquire) {
+            0 => return None,
+            b => b as usize,
+        },
+        23 => se_jit_call_nt_finish as *const () as usize,
         _ => return None,
     };
     Some(ptr as u64)
@@ -477,7 +488,7 @@ unsafe fn nt_dispatch_one(c: *mut SeCpu, target: u64, _resume: u64, _rsp_after_p
     disp(c, target)
 }
 
-#[cold]
+/// Not `#[cold]`: every call whose callee ends in a tail jump comes through here.
 #[inline(never)]
 unsafe fn nt_finish_call(c: *mut SeCpu, mut rc: i32, resume: u64) -> i32 {
     let cpu = &mut *c;
@@ -520,6 +531,14 @@ pub unsafe extern "C" fn se_jit_call_nt_direct(c: *mut SeCpu, target: u64, resum
         return SE_OK;
     }
     nt_finish_call(c, rc, resume)
+}
+
+/// End of a call that JIT code made itself (inline code-table hit, see `Lowerer::emit_call_ex`)
+/// when the callee did not simply return to `resume`: runs pending tail calls, drops the call
+/// depth the call site added, and reports like `se_jit_call_nt_direct` would.
+#[no_mangle]
+pub unsafe extern "C" fn se_jit_call_nt_finish(c: *mut SeCpu, rc: u64, resume: u64) -> i32 {
+    nt_finish_call(c, rc as i32, resume)
 }
 
 /// Fast parallel NT CALL helper (`identity_mem == true`) for indirect / HLE / COM calls.

@@ -7,14 +7,33 @@ use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::sync::Mutex;
 
-const CACHE_SLOTS: usize = 1 << 18; // 262,144 slots (~4 MiB)
+// 1,048,576 slots (16 MiB). Scarlet Nexus fills ~160k entries (functions + resume points) and keeps
+// growing; at 262,144 slots ~30% of lookups missed their home slot and ~1.3% of functions overflowed
+// into the mutex-protected fallback map on every call. At this size: ~93% home-slot hits, no overflow.
+const CACHE_BITS: u32 = 20;
+const CACHE_SLOTS: usize = 1 << CACHE_BITS;
+const PROBES: usize = 16;
 const CACHE_MASK: usize = CACHE_SLOTS - 1;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB W^X slabs
 
+/// Table geometry that JIT code embeds: call sites probe a target's home slot inline
+/// (`slots_base + code_table_home(target) * SLOT_BYTES`, key at +0, tagged code pointer at +8).
+/// Changing any of these invalidates cached code (`cache.rs` puts the bits in the version).
+pub const CODE_TABLE_BITS: u32 = CACHE_BITS;
+pub const CODE_TABLE_HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+pub const SLOT_BYTES: usize = 16;
+
+#[inline(always)]
+pub const fn code_table_home(target: u64) -> usize {
+    (target.wrapping_mul(CODE_TABLE_HASH_MUL) >> (64 - CODE_TABLE_BITS)) as usize
+}
+
+#[repr(C)]
 struct Slot {
     target: AtomicU64,
     fn_ptr: AtomicPtr<u8>,
 }
+const _: () = assert!(core::mem::size_of::<Slot>() == SLOT_BYTES);
 
 pub struct CodeTable {
     slots: Box<[Slot]>,
@@ -38,7 +57,12 @@ impl CodeTable {
 
     #[inline(always)]
     fn hash(target: u64) -> usize {
-        ((target.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 46) as usize & CACHE_MASK
+        code_table_home(target) & CACHE_MASK
+    }
+
+    /// Address of slot 0; the slots never move (allocated once, `clear` keeps the allocation).
+    pub fn slots_base(&self) -> u64 {
+        self.slots.as_ptr() as u64
     }
 
     #[inline(always)]
@@ -67,7 +91,7 @@ impl CodeTable {
     #[cold]
     #[inline(never)]
     fn get_slow_tagged(&self, target: u64, h: usize) -> Option<(SeNtFn64, bool)> {
-        for probe in 1..8 {
+        for probe in 1..PROBES {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
             let k = slot.target.load(Ordering::Relaxed);
             if k == target {
@@ -86,7 +110,7 @@ impl CodeTable {
         let raw = (func as usize) | (has_eh as usize);
         let ptr_val = raw as *mut u8;
         let h = Self::hash(target);
-        for probe in 0..8 {
+        for probe in 0..PROBES {
             let slot = &self.slots[(h + probe) & CACHE_MASK];
             let cur = slot.target.load(Ordering::Relaxed);
             if cur == target {
@@ -112,6 +136,13 @@ impl CodeTable {
             slot.target.store(0, Ordering::Release);
         }
         self.fallback.lock().unwrap().clear();
+    }
+
+    /// (slots in use, entries in the fallback map, total slots), for the startup log.
+    pub fn stats(&self) -> (u64, u64, u64) {
+        let used = self.slots.iter().filter(|s| s.target.load(Ordering::Relaxed) != 0).count() as u64;
+        let overflow = self.fallback.lock().map(|m| m.len() as u64).unwrap_or(0);
+        (used, overflow, CACHE_SLOTS as u64)
     }
 
     /// Writes (native code address, guest VA) pairs of every compiled function into `out`

@@ -7,11 +7,11 @@ It is a fork of [The Cabin Factory for Android](https://github.com/zwaetschge/th
 (MIT): a clean-room Windows runtime, an on-device x86-64 → ARM64 Cranelift lazy JIT, DXVK Native over
 Vulkan and an SDL3 launcher. See [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md) for what works.
 
-> **Status (v0.1): playable, work in progress.** Tested on an AYN Thor (Snapdragon 8 Gen 2, Android 13):
-> sign-in, menus, cutscenes and the tutorial play without visual problems with Mesa Turnip (see
-> [Graphics driver](#graphics-driver-adreno)). Menus and light scenes run at 60 fps at 1280×720; heavy
-> cutscenes and fights are CPU-bound on the game thread (about 25–45 fps measured before the v0.1 fix
-> described in [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md)). The first time new areas and effects
+> **Status (v0.2): playable, work in progress.** Tested on an AYN Thor (Snapdragon 8 Gen 2, Android 13):
+> sign-in, menus, cutscenes, the tutorial and the open-world hub play without visual problems with Mesa
+> Turnip (see [Graphics driver](#graphics-driver-adreno)). Menus and light scenes run at 60 fps at 1280×720;
+> the open-world hub runs at about 31 fps (32 ms per frame), limited by the CPU (Unreal's render and game
+> threads, see [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md)). The first time new areas and effects
 > appear, shader compilation causes short hitches; they are cached for later runs.
 
 The on-screen pad hides itself while a hardware controller is connected (for example a handheld's built-in
@@ -49,7 +49,11 @@ This is for players running their own copy on their own device.
 2. Open **Scarlet Nexus Port** and import your copy: **Choose Folder**, **Choose Data Pack (ZIP)**, or copy the
    folder over USB to `Android/data/io.github.solberlight.scarletnexus/files/game/` (internal storage or SD card).
 3. Tap **Sign in with Steam** and scan the QR code with the Steam mobile app.
-4. Tap **Play**. The first launch compiles the game's functions on the device and caches them.
+4. Tap **Play**. The first launch compiles the game's functions on the device and caches them
+   (`files/user/jit_cache/`, about 190 MB): expect a black screen for one to three minutes, then short
+   hitches the first time each area runs. Later launches load the cache and start quickly. An update that
+   changes the generated code starts a new cache the same way; the previous version's file is kept (one
+   only) and older ones are deleted.
 
 ## Graphics driver (Adreno)
 
@@ -72,7 +76,8 @@ No game files are needed to build:
 ```
 
 Without `SNPORT_KEYSTORE` the build signs with a local key it creates in `work/release.keystore`. Keep that
-file: an APK signed with a different key cannot be installed over an existing one.
+file: an APK signed with a different key cannot be installed over an existing one. `SNPORT_PROFILEABLE=1`
+makes the APK profileable from adb (`simpleperf stat --app ...`); release builds are not.
 
 ## Debug switches
 
@@ -83,6 +88,11 @@ from PowerShell, quote the value inside the device command):
 |---|---|
 | `HP_STUTTER=1` | frame-time summaries every 150 frames, and each slow frame with its pipeline compiles |
 | `W64_PROF=1` | sampling profiler: every 20 s, the busiest threads with their hottest game functions, callers, runtime helpers and Windows calls |
+| `W64_PIN=0` | no thread placement (by default the busiest thread is pinned to the fastest cores; `setprop debug.snport.pin 0` / `1` switches it while the game runs) |
+| `W64_FILES=1` | log every file lookup (operation, result, time, guest caller) to `files/user/files.log` |
+| `W64_GAMEIDX=0` | look up game files on the storage instead of the in-memory index of the game folder |
+| `W64_JIT_INLINE_CALLS=0`, `W64_JIT_INLINE_ATOMICS=0` | guest calls and `LOCK` instructions through runtime helpers instead of inline code (each setting has its own code cache) |
+| `W64_JIT_VERIFY=1` | run Cranelift's IR verifier on every compiled function (slow) |
 | `SN_VK_DRIVER=0` | use the system Vulkan driver even when a custom one is in `files/driver/` |
 | `SN_CVARS=r.X=1,r.Y=0` | extra `[SystemSettings]` lines for `Engine.ini` |
 | `DXVK_ASYNC=1`, `HP_RP_MODE=0/1/2` | DXVK async pipelines and render-pass barrier mode (both off by default; they caused flicker) |

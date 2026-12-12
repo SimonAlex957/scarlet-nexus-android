@@ -1,6 +1,9 @@
 //! Persistent ASLR-safe on-device relocatable JIT code cache (`<userdir>/jit_cache/`).
 //!
-//! Format: append-only binary log `<cache_dir>/ninahjit-v1-<arch>-<pe_sha16>.bin`.
+//! Format: append-only binary log `<cache_dir>/cfjit-<version>-<arch>-<pe_sha16>.bin`, where
+//! `<version>` is `cache_version()` in hex: each code generation variant has its own file, and
+//! the newest file of one other variant is kept so two builds or switch settings can be
+//! compared without rebuilding the cache every time.
 //! Each record stores the unpatched relocatable machine code + `(offset, helper_id)` table.
 //! On reload, `patch_relocs` fills in current-process helper addresses so cached code is
 //! 100% ASLR-safe across restarts, and truncated tail records are safely ignored.
@@ -15,8 +18,41 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 const CACHE_MAGIC: &[u8; 8] = b"SNPORTJ1";
-const CACHE_VERSION: u32 = 1;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
+
+/// Cached code embeds the code-table geometry (inline call probes), whether it was built with
+/// LSE atomics and the W64_JIT_INLINE_* switches, so all are part of the version (file name and
+/// header). Bump the high byte when code generation changes in other ways.
+/// 3: shared cold exit block, branch-chain call probes with cold slow paths.
+/// 4: a unit spans all `.pdata` chunks of its function.
+fn cache_version() -> u32 {
+    (4u32 << 24)
+        | ((crate::lower::host_has_lse() as u32) << 16)
+        | ((crate::lower::inline_calls_enabled() as u32) << 17)
+        | ((crate::lower::inline_atomics_enabled() as u32) << 18)
+        | crate::arena::CODE_TABLE_BITS
+}
+
+/// Delete cache files of other versions for this executable, except the most recently
+/// modified one.
+fn prune_other_versions(dir: &PathBuf, keep: &str, suffix: &str) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut others: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("cfjit-") && n.ends_with(suffix) && n != keep
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    others.sort();
+    others.pop(); // newest other variant stays
+    for (_, p) in others {
+        if fs::remove_file(&p).is_ok() {
+            eprintln!("[jit] removed old cache {}", p.display());
+        }
+    }
+}
 
 pub const FLAG_EH: u32 = 4;
 
@@ -47,7 +83,10 @@ impl DiskCache {
         } else {
             "other"
         };
-        let path = dir.join(format!("cfjit-v{CACHE_VERSION}-{arch}-{pe_sha16}.bin"));
+        let suffix = format!("-{arch}-{pe_sha16}.bin");
+        let name = format!("cfjit-{:08x}{suffix}", cache_version());
+        prune_other_versions(&dir, &name, &suffix);
+        let path = dir.join(&name);
 
         let mut loaded = 0usize;
         let mut valid_len = 0u64;
@@ -57,7 +96,7 @@ impl DiskCache {
             let mut hdr = [0u8; 24];
             if f.read_exact(&mut hdr).is_ok()
                 && &hdr[0..8] == CACHE_MAGIC
-                && u32::from_le_bytes(hdr[8..12].try_into().unwrap()) == CACHE_VERSION
+                && u32::from_le_bytes(hdr[8..12].try_into().unwrap()) == cache_version()
                 && u32::from_le_bytes(hdr[12..16].try_into().unwrap()) == HELPER_COUNT as u32
                 && u64::from_le_bytes(hdr[16..24].try_into().unwrap()) == pe_size
             {
@@ -123,7 +162,7 @@ impl DiskCache {
             if let Some(ref mut file) = f {
                 let mut hdr = [0u8; 24];
                 hdr[0..8].copy_from_slice(CACHE_MAGIC);
-                hdr[8..12].copy_from_slice(&CACHE_VERSION.to_le_bytes());
+                hdr[8..12].copy_from_slice(&cache_version().to_le_bytes());
                 hdr[12..16].copy_from_slice(&(HELPER_COUNT as u32).to_le_bytes());
                 hdr[16..24].copy_from_slice(&pe_size.to_le_bytes());
                 if file.write_all(&hdr).is_err() {
