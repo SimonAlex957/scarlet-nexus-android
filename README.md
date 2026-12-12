@@ -7,11 +7,11 @@ It is a fork of [The Cabin Factory for Android](https://github.com/zwaetschge/th
 (MIT): a clean-room Windows runtime, an on-device x86-64 → ARM64 Cranelift lazy JIT, DXVK Native over
 Vulkan and an SDL3 launcher. See [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md) for what works.
 
-> **Status (v0.2): playable, work in progress.** Tested on an AYN Thor (Snapdragon 8 Gen 2, Android 13):
+> **Status (v0.3): playable, work in progress.** Tested on an AYN Thor (Snapdragon 8 Gen 2, Android 13):
 > sign-in, menus, cutscenes, the tutorial and the open-world hub play without visual problems with Mesa
 > Turnip (see [Graphics driver](#graphics-driver-adreno)). Menus and light scenes run at 60 fps at 1280×720;
-> the open-world hub runs at about 31 fps (32 ms per frame), limited by the CPU (Unreal's render and game
-> threads, see [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md)). The first time new areas and effects
+> the open-world hub runs at about 35 fps (29 ms per frame) and the opening cinematic at about 44 fps,
+> limited by the CPU (Unreal's game and render threads, see [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md)). The first time new areas and effects
 > appear, shader compilation causes short hitches; they are cached for later runs.
 
 The on-screen pad hides itself while a hardware controller is connected (for example a handheld's built-in
@@ -38,6 +38,8 @@ This is for players running their own copy on their own device.
 ## Requirements
 
 - Android 10+ (`minSdk 29`), `arm64-v8a`, Vulkan 1.1+, 12 GB RAM or more recommended.
+- An ARMv8.2-A CPU with LSE atomics, RCpc, dot product and FP16: Snapdragon 845 or newer; Snapdragon 8 Gen 1
+  or newer recommended. The launcher checks `/proc/cpuinfo` and won't start the game on older CPUs.
 - Your own PC installation of *Scarlet Nexus* (~19 GB), containing:
   - `ScarletNexus/Binaries/Win64/ScarletNexus-Win64-Shipping.exe` (Steam build 8358165, as installed by Steam) and `SDL2.dll`
   - `ScarletNexus/Content/Paks/` (`pakchunk*-WindowsNoEditor.{pak,ucas,utoc,sig}`, `global.{ucas,utoc}`)
@@ -79,6 +81,10 @@ Without `SNPORT_KEYSTORE` the build signs with a local key it creates in `work/r
 file: an APK signed with a different key cannot be installed over an existing one. `SNPORT_PROFILEABLE=1`
 makes the APK profileable from adb (`simpleperf stat --app ...`); release builds are not.
 
+`jit/examples/jitbench.rs` compiles a list of game functions offline (on the build machine, from your own
+executable) with and without the JIT's newer optimisations, runs Cranelift's verifier on them, and reports
+code size and any fallbacks; see the comment at its top.
+
 ## Debug switches
 
 Set at game start from `adb shell setprop debug.snport.env "KEY=VALUE;KEY2=VALUE2"` (91 characters at most;
@@ -92,6 +98,8 @@ from PowerShell, quote the value inside the device command):
 | `W64_FILES=1` | log every file lookup (operation, result, time, guest caller) to `files/user/files.log` |
 | `W64_GAMEIDX=0` | look up game files on the storage instead of the in-memory index of the game folder |
 | `W64_JIT_INLINE_CALLS=0`, `W64_JIT_INLINE_ATOMICS=0` | guest calls and `LOCK` instructions through runtime helpers instead of inline code (each setting has its own code cache) |
+| `W64_JIT_DIRTY=0` | at calls and returns, store every guest register the function writes, not only those changed since the last store (own code cache) |
+| `W64_JIT_JUMP_TABLES=0` | leave `switch` jumps as tail dispatches instead of branches inside the compiled function (own code cache) |
 | `W64_JIT_VERIFY=1` | run Cranelift's IR verifier on every compiled function (slow) |
 | `SN_VK_DRIVER=0` | use the system Vulkan driver even when a custom one is in `files/driver/` |
 | `SN_CVARS=r.X=1,r.Y=0` | extra `[SystemSettings]` lines for `Engine.ini` |

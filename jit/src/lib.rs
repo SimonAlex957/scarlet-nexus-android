@@ -110,10 +110,11 @@ impl JitEngine {
         let n = self.compiled_count.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || (n & (n - 1)) == 0 {
             eprintln!(
-                "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={}",
+                "[jit] compiled count={n} target=0x{target:x} insns={} bytes={} eh={} dirty_fallbacks={}",
                 decoded.instructions.len(),
                 patched.len(),
-                has_eh as u8
+                has_eh as u8,
+                crate::lower::DIRTY_FALLBACKS.load(Ordering::Relaxed)
             );
         }
         Some((func, has_eh))

@@ -102,10 +102,37 @@ Measured in the open-world hub on an AYN Thor (render thread ~93% busy, game thr
   scan thread in Android's system server spent ~70% of the prime core and cut the hub to ~20 fps; a reboot
   cleared it.
 
+## v0.3: ARMv8.2 and fewer register stores
+
+Same hub view, same clocks (p50 / p95 frame time): v0.2 32.0 / ~39 ms → native ARMv8.2 31.6 / 35.1 ms →
+JIT gen5 28.8 / 31.2 ms with a warm code cache (29.4 / 31.3 ms on the first, cold start). The opening
+cinematic (Blueprint-heavy, game-thread bound): ~31 ms on 0.1.1 → 22.7 ms p50 (p95 26.1 ms); the 0.1.1
+recording also had a stray CPU hog on the device, so that comparison is not a clean A/B.
+
+- **ARMv8.2-A minimum.** The native code (runtime, DXVK, SDL, hooks; Rust JIT) is built for ARMv8.2-A with
+  LSE, RCpc, dot product and FP16 (Snapdragon 845+), so atomics are single instructions instead of calls
+  to `__aarch64_ldadd*`-style helpers (3,170 call sites → 328, those left are in the prebuilt libc++
+  locale set-up). The render thread's DXVK reference counting was the main user. The launcher refuses to
+  start on CPUs without these features.
+- **Dirty guest registers.** At calls, returns and other exits the JIT stored every guest register the
+  function writes. It now stores only those changed since they were last stored or loaded: a forward
+  dataflow over the function's blocks gives the set at each block entry, the lowering tracks it exactly
+  inside a block, and every branch into a block is checked against the analysis (a mismatch recompiles
+  the function the old way). Code −10% over the ~111K functions the hub uses.
+- **`switch` jump tables.** `jmp reg` from a recognised table (MSVC image-base RVA tables, clang
+  table-relative tables, two-level byte tables; found by evaluating the instructions before the jump)
+  branches to blocks of the same compiled function through a compare tree; any other value still leaves
+  the unit as before. 720 of 907 indirect jumps in the hub's functions are recognised.
+- `jit/examples/jitbench.rs` compiles a list of functions offline for AArch64 with and without these
+  changes, with Cranelift's verifier on, and reports size and fallbacks (0 errors, 0 fallbacks).
+
 ## Next
 
-- Fewer guest-register stores and reloads around calls; `switch` jump tables inside a compiled unit
-  instead of tail dispatch; LSE atomics in the native code (DXVK, runtime).
+- The game thread is now the busier one (~95% in the hub, ~97% in the opening cinematic): Blueprint VM
+  opcode dispatch (`call [GNatives + op*8]`, many tiny indirect calls), PhysX, world tick. Ideas: inline
+  indirect-call target caches at hot call sites, cheaper call/return sequences, hot/cold code layout in
+  the cache (L1i misses are high).
+- Render thread: DXVK COM calls (~10%) and Windows waits.
 - Missing imports still logged: `WinHttpGetDefaultProxyConfiguration`, `CertOpenSystemStoreW`,
   `ImmGetProperty`, Media Foundation (video playback).
 - A launcher option to pick a driver package instead of copying it to `files/driver/`.

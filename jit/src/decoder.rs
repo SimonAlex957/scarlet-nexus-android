@@ -1,7 +1,7 @@
 //! PE64 `.pdata` unwind-range parser & `iced-x86` CFG function decoder.
 //! Operates directly on the user's mapped PE image in RAM (zero game bytes in repo).
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -188,6 +188,251 @@ pub struct DecodedFunction {
     pub instructions: BTreeMap<u64, Instruction>,
     /// Basic-block entry PCs (entry + all internal branch targets + post-branch fallthroughs).
     pub block_starts: BTreeSet<u64>,
+    /// `jmp reg` PCs recognised as `switch` jumps, with the in-function targets of their table.
+    pub jump_tables: HashMap<u64, Vec<u64>>,
+}
+
+/// What the forward evaluation in `find_jump_table` knows about a register.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sym {
+    Unknown,
+    /// value at the start of the window
+    Init(Register),
+    Const(u64),
+    /// a 32-bit entry of the table at `table`, signed or not, with `n` entries
+    Entry { table: Addr, signed: bool, n: usize },
+    /// `Entry` plus a base
+    Target { table: Addr, signed: bool, n: usize, plus: Addr },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Addr {
+    Abs(u64),
+    /// initial value of the register plus a displacement
+    InitPlus(Register, u64),
+}
+
+/// Recognise a `switch` dispatch ending in the indirect `jmp reg` at `jmp_pc` and return the
+/// targets of its table. Handles what MSVC and clang emit:
+///
+/// ```text
+///     cmp   idx, N-1 ; ja default            (or jae with N)
+///   [ movzx idx, byte [base + idx + bytes] ]       two-level table
+///     mov   e<t>, dword [base + idx*4 + table]     u32 RVAs, base = image base (MSVC)
+///     add   <t>, base ; jmp <t>
+///
+///     lea   rT, [table] ; movsxd <t>, dword [rT + idx*4] ; add <t>, rT ; jmp <t>   (i32 offsets)
+/// ```
+///
+/// by evaluating the up to 64 instructions before the `jmp` (fallthrough predecessors only)
+/// with symbolic register values. A base register that is not set in that window and is added
+/// back as it was is taken to be the image base (MSVC loads `__ImageBase` once per function).
+/// The table is used only if every entry lies in the same function. The lowering still checks
+/// the computed target at run time, so a wrong match costs speed, never correctness.
+fn find_jump_table(
+    pe: &MappedPe,
+    insns: &BTreeMap<u64, Instruction>,
+    fall_pred: &HashMap<u64, u64>,
+    jmp_pc: u64,
+    in_bounds: &dyn Fn(u64) -> bool,
+) -> Option<Vec<u64>> {
+    let jmp = insns.get(&jmp_pc)?;
+    if jmp.op0_kind() != OpKind::Register || !jmp.op0_register().is_gpr64() {
+        return None;
+    }
+    let mut window = vec![jmp_pc];
+    let mut cur = jmp_pc;
+    while window.len() < 64 {
+        match fall_pred.get(&cur) {
+            Some(&p) if insns.contains_key(&p) => {
+                window.push(p);
+                cur = p;
+            }
+            _ => break,
+        }
+    }
+    window.reverse();
+
+    let mut regs: HashMap<Register, Sym> = HashMap::new();
+    let mut bound: HashMap<Register, usize> = HashMap::new();
+    // register -> register it was copied from (same value, as far as the index goes)
+    let mut alias: HashMap<Register, Register> = HashMap::new();
+    // `cmp reg, imm` whose flags are still current
+    let mut pending_cmp: Option<(Register, i64)> = None;
+    let get = |regs: &HashMap<Register, Sym>, r: Register| -> Sym {
+        regs.get(&r.full_register()).copied().unwrap_or(Sym::Init(r.full_register()))
+    };
+    let addr_of = |sym: Sym, disp: u64| -> Option<Addr> {
+        match sym {
+            Sym::Const(c) => Some(Addr::Abs(c.wrapping_add(disp))),
+            Sym::Init(r) => Some(Addr::InitPlus(r, disp)),
+            _ => None,
+        }
+    };
+    let resolve = |a: Addr| -> u64 {
+        match a {
+            Addr::Abs(v) => v,
+            Addr::InitPlus(_, d) => pe.base.wrapping_add(d),
+        }
+    };
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    for &pc in &window {
+        let ins = &insns[&pc];
+        let m = ins.mnemonic();
+        if pc == jmp_pc {
+            let Sym::Target { table, signed, n, plus } = get(&regs, ins.op0_register()) else { return None };
+            // an unset base added back to its own table: the image base
+            let ok = match (table, plus) {
+                (Addr::Abs(_), Addr::Abs(_)) => true,
+                (Addr::InitPlus(r, _), Addr::InitPlus(q, 0)) => r == q,
+                _ => false,
+            };
+            if !ok {
+                return None;
+            }
+            let table = resolve(table);
+            let plus = resolve(plus);
+            let raw = pe.slice_from(table, n * 4)?;
+            if raw.len() < n * 4 {
+                return None;
+            }
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let e = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+                let t = if signed { plus.wrapping_add(e as i32 as i64 as u64) } else { plus.wrapping_add(e as u64) };
+                if !in_bounds(t) || !pe.contains_code(t) {
+                    return None;
+                }
+                out.push(t);
+            }
+            return Some(out);
+        }
+        let r0 = if ins.op_count() > 0 && ins.op0_kind() == OpKind::Register { ins.op0_register().full_register() } else { Register::None };
+        if matches!(m, Mnemonic::Ja | Mnemonic::Jae) {
+            if let Some((c, imm)) = pending_cmp {
+                let n = if m == Mnemonic::Ja { imm + 1 } else { imm };
+                if (1..=4096).contains(&n) {
+                    let root = alias.get(&c).copied().unwrap_or(c);
+                    let same: Vec<Register> = alias.iter().filter(|(_, &v)| v == root).map(|(&k, _)| k).collect();
+                    for r in same.into_iter().chain([c, root]) {
+                        bound.insert(r, n as usize);
+                    }
+                }
+            }
+            continue;
+        }
+        let rmod = ins.rflags_modified();
+        if rmod != 0 {
+            pending_cmp = None;
+        }
+        // registers this instruction writes (op0 for the forms handled below, else from iced)
+        let written: Vec<Register> = factory
+            .info(ins)
+            .used_registers()
+            .iter()
+            .filter(|ur| {
+                matches!(
+                    ur.access(),
+                    iced_x86::OpAccess::Write | iced_x86::OpAccess::CondWrite | iced_x86::OpAccess::ReadWrite | iced_x86::OpAccess::ReadCondWrite
+                ) && ur.register().is_gpr()
+            })
+            .map(|ur| ur.register().full_register())
+            .collect();
+        for &w in &written {
+            // copies of the old value are no longer copies of this register
+            alias.retain(|_, v| *v != w);
+            alias.remove(&w);
+        }
+        let mem_simple = ins.op_count() > 1 && ins.op1_kind() == OpKind::Memory && ins.memory_base() != Register::None
+            && ins.memory_base() != Register::RIP && ins.memory_index() != Register::None && ins.segment_prefix() == Register::None;
+        let mut handled = true;
+        match m {
+            Mnemonic::Cmp
+                if r0 != Register::None
+                    && matches!(
+                        ins.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate8to64 | OpKind::Immediate32 | OpKind::Immediate32to64
+                    ) =>
+            {
+                pending_cmp = Some((r0, ins.immediate(1) as i64));
+            }
+            Mnemonic::Cdqe => {
+                // rax = sign-extended eax: same index
+                regs.insert(Register::RAX, Sym::Unknown);
+            }
+            Mnemonic::Lea if r0 != Register::None && ins.is_ip_rel_memory_operand() => {
+                regs.insert(r0, Sym::Const(ins.ip_rel_memory_address()));
+                bound.remove(&r0);
+            }
+            Mnemonic::Mov | Mnemonic::Movsxd | Mnemonic::Movzx
+                if r0 != Register::None && ins.op1_kind() == OpKind::Register && ins.op1_register().is_gpr() =>
+            {
+                let src = ins.op1_register();
+                let v = if m == Mnemonic::Mov && src.is_gpr64() { get(&regs, src) } else { Sym::Unknown };
+                regs.insert(r0, v);
+                let sf = src.full_register();
+                if sf != r0 {
+                    alias.insert(r0, alias.get(&sf).copied().unwrap_or(sf));
+                }
+                match bound.get(&sf).copied() {
+                    Some(n) => bound.insert(r0, n),
+                    None => bound.remove(&r0),
+                };
+            }
+            Mnemonic::Movzx if r0 != Register::None && mem_simple && ins.memory_size().size() == 1 && ins.memory_index_scale() == 1 => {
+                let idx = ins.memory_index().full_register();
+                let byte_tab = addr_of(get(&regs, ins.memory_base()), ins.memory_displacement64());
+                let idx_bound = bound.get(&idx).copied();
+                regs.insert(r0, Sym::Unknown);
+                bound.remove(&r0);
+                if let (Some(n), Some(t)) = (idx_bound, byte_tab) {
+                    if let Some(bytes) = pe.slice_from(resolve(t), n) {
+                        if bytes.len() == n {
+                            bound.insert(r0, *bytes.iter().max()? as usize + 1);
+                        }
+                    }
+                }
+            }
+            Mnemonic::Mov | Mnemonic::Movsxd
+                if r0 != Register::None && mem_simple && ins.memory_size().size() == 4 && ins.memory_index_scale() == 4 =>
+            {
+                let idx = ins.memory_index().full_register();
+                let table = addr_of(get(&regs, ins.memory_base()), ins.memory_displacement64());
+                let v = match (bound.get(&idx).copied(), table) {
+                    (Some(n), Some(table)) => Sym::Entry { table, signed: m == Mnemonic::Movsxd, n },
+                    _ => Sym::Unknown,
+                };
+                regs.insert(r0, v);
+                bound.remove(&r0);
+            }
+            Mnemonic::Add if r0 != Register::None && ins.op1_kind() == OpKind::Register && ins.op1_register().is_gpr64() => {
+                let (a, b) = (get(&regs, r0), get(&regs, ins.op1_register()));
+                let base_of = |v: Sym| match v {
+                    Sym::Const(c) => Some(Addr::Abs(c)),
+                    Sym::Init(r) => Some(Addr::InitPlus(r, 0)),
+                    _ => None,
+                };
+                let v = match (a, b) {
+                    (Sym::Entry { table, signed, n }, other) | (other, Sym::Entry { table, signed, n }) => match base_of(other) {
+                        Some(plus) => Sym::Target { table, signed, n, plus },
+                        None => Sym::Unknown,
+                    },
+                    _ => Sym::Unknown,
+                };
+                regs.insert(r0, v);
+                bound.remove(&r0);
+            }
+            _ => handled = false,
+        }
+        if !handled {
+            // anything else: forget every register it may write
+            for r in written {
+                regs.insert(r, Sym::Unknown);
+                bound.remove(&r);
+            }
+        }
+    }
+    None
 }
 
 /// Decode a bounded CFG starting at `entry` using `iced-x86`.
@@ -216,6 +461,10 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
     let mut instructions: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut block_starts: BTreeSet<u64> = BTreeSet::new();
     let mut queue: VecDeque<u64> = VecDeque::new();
+    // next_ip -> pc of instructions that may fall through to next_ip (for find_jump_table)
+    let mut fall_pred: HashMap<u64, u64> = HashMap::new();
+    let mut jump_tables: HashMap<u64, Vec<u64>> = HashMap::new();
+    let want_tables = crate::lower::jump_tables_enabled();
 
     block_starts.insert(entry);
     queue.push_back(entry);
@@ -238,6 +487,9 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
             }
             let next_pc = ins.next_ip();
             instructions.insert(pc, ins);
+            if !matches!(ins.flow_control(), FlowControl::UnconditionalBranch | FlowControl::Return | FlowControl::IndirectBranch) {
+                fall_pred.insert(next_pc, pc);
+            }
 
             // Cold-prefix checkpoint terminates this block explicitly.
             if stop_pc != 0 && pc == stop_pc {
@@ -299,7 +551,21 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
                         break;
                     }
                 }
-                FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {
+                FlowControl::IndirectBranch => {
+                    if want_tables && ins.mnemonic() == Mnemonic::Jmp {
+                        if let Some(targets) = find_jump_table(pe, &instructions, &fall_pred, pc, &in_bounds) {
+                            for &t in &targets {
+                                block_starts.insert(t);
+                                if !instructions.contains_key(&t) {
+                                    queue.push_back(t);
+                                }
+                            }
+                            jump_tables.insert(pc, targets);
+                        }
+                    }
+                    break;
+                }
+                FlowControl::Return | FlowControl::Exception => {
                     break;
                 }
                 FlowControl::XbeginXabortXend => {
@@ -319,5 +585,6 @@ pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<Decode
         bound_hi,
         instructions,
         block_starts,
+        jump_tables,
     })
 }

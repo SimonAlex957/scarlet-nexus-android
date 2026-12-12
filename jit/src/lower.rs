@@ -69,18 +69,13 @@ fn is_live_flag_gated_mnemonic(m: Mnemonic) -> bool {
     )
 }
 
-fn compute_function_usage(
-    decoded: &DecodedFunction,
-    live_flags: &HashMap<u64, u32>,
-) -> FunctionUsage {
-    let mut factory = InstructionInfoFactory::new();
+/// The GPRs one instruction reads or writes (`used`) and may write (`written`), as bit masks
+/// (bit i = GPR i in `gpr_info` numbering). The lowering of an instruction never writes a GPR
+/// outside its `written` set; `compute_function_usage` and the dirty-register analysis rely on it.
+fn insn_gpr_masks(factory: &mut InstructionInfoFactory, ins: &Instruction) -> (u16, u16) {
     let mut used_gprs = 0u16;
     let mut written_gprs = 0u16;
-    let mut uses_flags = false;
-    let mut writes_flags = false;
-    let mut writes_df = false;
-
-    for (&pc, ins) in &decoded.instructions {
+    {
         let info = factory.info(ins);
         for ur in info.used_registers() {
             if let Some((idx, _, _)) = gpr_info(ur.register()) {
@@ -157,6 +152,26 @@ fn compute_function_usage(
             }
             _ => {}
         }
+    }
+    (used_gprs, written_gprs)
+}
+
+fn compute_function_usage(
+    decoded: &DecodedFunction,
+    live_flags: &HashMap<u64, u32>,
+) -> FunctionUsage {
+    let mut factory = InstructionInfoFactory::new();
+    let mut used_gprs = 0u16;
+    let mut written_gprs = 0u16;
+    let mut uses_flags = false;
+    let mut writes_flags = false;
+    let mut writes_df = false;
+
+    for (&pc, ins) in &decoded.instructions {
+        let (u, w) = insn_gpr_masks(&mut factory, ins);
+        used_gprs |= u;
+        written_gprs |= w;
+        let m = ins.mnemonic();
 
         // Flag usage tracking
         let live = live_flags.get(&pc).copied().unwrap_or(ALL_ARITH_FLAGS);
@@ -240,6 +255,104 @@ pub(crate) fn inline_calls_enabled() -> bool {
 pub(crate) fn inline_atomics_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_switch("W64_JIT_INLINE_ATOMICS", true))
+}
+
+/// At guest calls, returns and other places where the guest registers are written back to the
+/// `SeCpu`, store only the registers that may have changed since they were last stored or
+/// loaded, instead of every register the function writes. `W64_JIT_DIRTY=0` stores them all.
+pub(crate) fn dirty_regs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch("W64_JIT_DIRTY", true))
+}
+
+/// Lower recognised `switch` jumps (`decoder::find_jump_table`) to in-function branches
+/// instead of leaving the compiled unit. `W64_JIT_JUMP_TABLES=0` leaves them as tail jumps.
+pub(crate) fn jump_tables_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch("W64_JIT_JUMP_TABLES", true))
+}
+
+/// Functions compiled a second time without dirty-register tracking because the lowering wrote
+/// a register the analysis did not expect (see `compute_dirty_in`).
+pub(crate) static DIRTY_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For each basic block (by start PC), the guest GPRs that may hold a value not yet stored to
+/// the `SeCpu` when the block is entered ("dirty"), as a `gpr_info` bit mask.
+///
+/// Forward dataflow over the decoded blocks. The entry is clean (everything was just loaded);
+/// an instruction adds the registers it may write (`insn_gpr_masks`), and a guest CALL leaves
+/// everything clean, since the lowering stores the dirty registers, calls, and reloads every
+/// register the function uses. Successors are over-approximated: every in-function branch
+/// target and every fallthrough an instruction might take. Extra edges only make the sets larger.
+/// The lowering tracks the exact set as it goes and checks it against these sets on every edge
+/// into a guest block; if they ever disagree, the function is compiled again without tracking.
+fn compute_dirty_in(decoded: &DecodedFunction) -> HashMap<u64, u16> {
+    let starts: Vec<u64> = decoded
+        .block_starts
+        .iter()
+        .copied()
+        .filter(|s| decoded.instructions.contains_key(s))
+        .collect();
+    let index: HashMap<u64, usize> = starts.iter().enumerate().map(|(i, &s)| (s, i)).collect();
+    let mut factory = InstructionInfoFactory::new();
+    // per block: (clears: a CALL makes all registers clean, gen: written after the last CALL, successors)
+    let mut blks: Vec<(bool, u16, Vec<usize>)> = Vec::with_capacity(starts.len());
+    for &start in &starts {
+        let mut clears = false;
+        let mut gen = 0u16;
+        let mut succ = Vec::new();
+        let mut pc = start;
+        while let Some(ins) = decoded.instructions.get(&pc) {
+            if pc != start {
+                if let Some(&i) = index.get(&pc) {
+                    succ.push(i);
+                    break;
+                }
+            }
+            if ins.mnemonic() == Mnemonic::Call {
+                clears = true;
+                gen = 0;
+            } else {
+                gen |= insn_gpr_masks(&mut factory, ins).1;
+                if ins.op_count() >= 1
+                    && matches!(ins.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16)
+                {
+                    if let Some(&i) = index.get(&ins.near_branch_target()) {
+                        succ.push(i);
+                    }
+                }
+            }
+            if let Some(targets) = decoded.jump_tables.get(&pc) {
+                succ.extend(targets.iter().filter_map(|t| index.get(t).copied()));
+            }
+            if matches!(
+                ins.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
+            ) {
+                break;
+            }
+            pc = ins.next_ip();
+        }
+        blks.push((clears, gen, succ));
+    }
+    let mut din = vec![0u16; starts.len()];
+    let mut queued = vec![true; starts.len()];
+    let mut work: Vec<usize> = (0..starts.len()).rev().collect();
+    while let Some(i) = work.pop() {
+        queued[i] = false;
+        let (clears, gen, ref succ) = blks[i];
+        let out = if clears { gen } else { din[i] | gen };
+        for &t in succ {
+            if out & !din[t] != 0 {
+                din[t] |= out;
+                if !queued[t] {
+                    queued[t] = true;
+                    work.push(t);
+                }
+            }
+        }
+    }
+    starts.into_iter().zip(din).collect()
 }
 
 /// Whether the JIT emits ARMv8.1 LSE atomics (`LDADDAL`, `CASAL`, ...): only when this CPU has
@@ -730,6 +843,15 @@ pub(crate) struct Lowerer<'a, 'b> {
     pub(crate) arm_tso: bool,
     pub(crate) cur_live_flags: u32,
     pub(crate) usage: FunctionUsage,
+    /// Guest GPRs that may differ from their `SeCpu` copy at the current point of the lowering
+    /// (`gpr_info` bits); flushes store only these. All bits set when tracking is off.
+    pub(crate) dirty: u16,
+    /// `compute_dirty_in` result, `None` when tracking is off.
+    pub(crate) dirty_in: Option<HashMap<u64, u16>>,
+    /// Set when an edge into a guest block carries a dirty register its entry set lacks.
+    pub(crate) dirty_mismatch: bool,
+    /// `DecodedFunction::jump_tables`.
+    pub(crate) jump_tables: HashMap<u64, Vec<u64>>,
     pub(crate) helper_gvs: [Option<GlobalValue>; HELPER_COUNT],
     // Cached Cranelift SigRefs for helper calls
     pub(crate) sig_load_u64: cranelift_codegen::ir::SigRef,
@@ -751,6 +873,33 @@ pub(crate) struct Lowerer<'a, 'b> {
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
+    /// Define guest GPR `idx` (outside of loads from the `SeCpu`): it is now dirty.
+    #[inline]
+    pub(crate) fn def_gpr(&mut self, idx: usize, v: Value) {
+        self.b.def_var(self.regs[idx], v);
+        self.dirty |= 1u16 << idx;
+    }
+
+    /// Record an edge from the current point to the guest block at `target`.
+    #[inline]
+    pub(crate) fn note_edge(&mut self, target: u64) {
+        if let Some(din) = &self.dirty_in {
+            let need = self.dirty & self.usage.written_gprs;
+            if need & !din.get(&target).copied().unwrap_or(0) != 0 {
+                self.dirty_mismatch = true;
+            }
+        }
+    }
+
+    /// Start lowering the guest block at `start`.
+    #[inline]
+    pub(crate) fn enter_block(&mut self, start: u64) {
+        self.dirty = match &self.dirty_in {
+            Some(din) => din.get(&start).copied().unwrap_or(0xffff),
+            None => 0xffff,
+        };
+    }
+
     pub(crate) fn helper_ptr(&mut self, id: HelperId) -> Value {
         let idx = id as usize;
         let gv = if let Some(existing) = self.helper_gvs[idx] {
@@ -822,7 +971,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     pub(crate) fn flush_state_to_cpu_ex(&mut self, flush_flags: bool) {
         let mf = mf_trusted();
-        let written = self.usage.written_gprs;
+        let written = self.usage.written_gprs & self.dirty;
         for i in 0..16 {
             if (written & (1u16 << i)) != 0 {
                 let v = self.b.use_var(self.regs[i]);
@@ -922,7 +1071,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 _ => unreachable!(),
             }
         };
-        self.b.def_var(self.regs[idx], new_full);
+        self.def_gpr(idx, new_full);
     }
 
     pub(crate) fn effective_addr(&mut self, ins: &Instruction) -> Value {
@@ -1528,6 +1677,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.seal_block(ok_blk);
         let reload_flags = !self.identity_mem || self.cur_live_flags != 0 || self.usage.writes_df;
         self.load_state_from_cpu_ex(reload_flags);
+        // ok_blk is the only way on, so every register now equals its SeCpu copy
+        if self.dirty_in.is_some() {
+            self.dirty = 0;
+        }
     }
 
     pub(crate) fn emit_poll_backedge(&mut self) {
@@ -1554,12 +1707,44 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         self.b.seal_block(cont_blk);
     }
 
+    /// `jmp target` for a `switch`: branch to the guest block of whichever table entry equals
+    /// the computed target (a compare tree); anything else leaves the unit as before.
+    fn emit_jump_table(&mut self, target: Value, table: &[u64], pc: u64) {
+        let mut cases: Vec<u64> = table.iter().copied().filter(|t| self.blocks.contains_key(t)).collect();
+        cases.sort_unstable();
+        cases.dedup();
+        if cases.is_empty() {
+            self.emit_tail(target);
+            return;
+        }
+        if cases.iter().any(|&t| t <= pc) {
+            self.emit_poll_backedge();
+        }
+        let mut sw = cranelift_frontend::Switch::new();
+        for &t in &cases {
+            self.note_edge(t);
+            sw.set_entry(t as u128, self.blocks[&t]);
+        }
+        let other_blk = self.b.create_block();
+        self.b.set_cold_block(other_blk);
+        sw.emit(self.b, target, other_blk);
+        self.b.switch_to_block(other_blk);
+        self.b.seal_block(other_blk);
+        self.emit_tail(target);
+    }
+
     pub(crate) fn emit_cond_branch(&mut self, taken: Value, target: u64, next_pc: u64, pc: u64) {
         if target <= pc {
             self.emit_poll_backedge();
         }
         let fall_blk = self.blocks.get(&next_pc).copied();
         let tgt_blk = self.blocks.get(&target).copied();
+        if fall_blk.is_some() {
+            self.note_edge(next_pc);
+        }
+        if tgt_blk.is_some() {
+            self.note_edge(target);
+        }
         match (tgt_blk, fall_blk) {
             (Some(tb), Some(fb)) => {
                 self.b.ins().brif(taken, tb, &[], fb, &[]);
@@ -1841,7 +2026,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let val = self.read_op(ins, 0, w);
                 let rsp = self.b.use_var(self.regs[4]);
                 let nrsp = self.b.ins().iadd_imm(rsp, -(w as i64));
-                self.b.def_var(self.regs[4], nrsp);
+                self.def_gpr(4, nrsp);
                 self.mem_store(nrsp, val, w);
                 return Ok(false);
             }
@@ -1850,7 +2035,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let rsp = self.b.use_var(self.regs[4]);
                 let val = self.mem_load(rsp, w);
                 let nrsp = self.b.ins().iadd_imm(rsp, w as i64);
-                self.b.def_var(self.regs[4], nrsp);
+                self.def_gpr(4, nrsp);
                 self.write_op(ins, 0, val, w);
                 return Ok(false);
             }
@@ -1859,7 +2044,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let fl = self.b.ins().load(types::I64, mf_trusted(), self.cpu, 136);
                 let rsp = self.b.use_var(self.regs[4]);
                 let nrsp = self.b.ins().iadd_imm(rsp, -8);
-                self.b.def_var(self.regs[4], nrsp);
+                self.def_gpr(4, nrsp);
                 self.mem_store(nrsp, fl, 8);
                 return Ok(false);
             }
@@ -1867,7 +2052,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let rsp = self.b.use_var(self.regs[4]);
                 let fl = self.mem_load(rsp, 8);
                 let nrsp = self.b.ins().iadd_imm(rsp, 8);
-                self.b.def_var(self.regs[4], nrsp);
+                self.def_gpr(4, nrsp);
                 self.b.ins().store(mf_trusted(), fl, self.cpu, 136);
                 let extract = |b: &mut FunctionBuilder, fl: Value, mask: u64| -> Value {
                     let m = b.ins().band_imm(fl, mask as i64);
@@ -2387,6 +2572,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         self.emit_poll_backedge();
                     }
                     if let Some(&tb) = self.blocks.get(&target) {
+                        self.note_edge(target);
                         self.b.ins().jump(tb, &[]);
                     } else {
                         let tv = self.b.ins().iconst(types::I64, target as i64);
@@ -2394,7 +2580,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                 } else {
                     let tv = self.read_op(ins, 0, 8);
-                    self.emit_tail(tv);
+                    match self.jump_tables.get(&pc).cloned() {
+                        Some(targets) => self.emit_jump_table(tv, &targets, pc),
+                        None => self.emit_tail(tv),
+                    }
                 }
                 return Ok(true);
             }
@@ -2416,7 +2605,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let ra = self.mem_load(rsp, 8);
                 let pop_extra = if ins.op_count() == 1 { ins.immediate16() as i64 } else { 0 };
                 let nrsp = self.b.ins().iadd_imm(rsp, 8 + pop_extra);
-                self.b.def_var(self.regs[4], nrsp);
+                self.def_gpr(4, nrsp);
                 self.flush_state_for_call_or_ret();
                 self.b.ins().store(mf_trusted(), ra, self.cpu, 128);
                 let ok = self.b.ins().iconst(types::I32, SE_OK as i64);
@@ -2445,7 +2634,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                     }
                 };
                 let new_rax = self.b.ins().select(eq, rax, loaded);
-                self.b.def_var(self.regs[0], new_rax);
+                self.def_gpr(0, new_rax);
                 self.b.def_var(self.zf, eq);
                 return Ok(false);
             }
@@ -3239,8 +3428,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 };
                 let lo = self.b.ins().band_imm(s, 0xffff_ffff);
                 let hi = self.b.ins().ushr_imm(s, 32);
-                self.b.def_var(self.regs[0], lo);
-                self.b.def_var(self.regs[2], hi);
+                self.def_gpr(0, lo);
+                self.def_gpr(2, hi);
                 return Ok(false);
             }
 
@@ -3449,6 +3638,27 @@ pub fn compile_function_for_isa(
     identity_mem: bool,
     isa: &dyn cranelift_codegen::isa::TargetIsa,
 ) -> Result<CompiledCode, String> {
+    if dirty_regs_enabled() {
+        if let Some(code) = compile_function_inner(decoded, stop_pc, identity_mem, isa, true)? {
+            return Ok(code);
+        }
+        let n = DIRTY_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 8 {
+            eprintln!("[jit] 0x{:x}: dirty-register sets disagree with the lowering; compiled without them", decoded.entry);
+        }
+    }
+    compile_function_inner(decoded, stop_pc, identity_mem, isa, false)
+        .map(|c| c.expect("compile without dirty tracking"))
+}
+
+/// `Ok(None)`: dirty tracking was on and the lowering found an edge it did not expect.
+pub fn compile_function_inner(
+    decoded: &DecodedFunction,
+    stop_pc: u64,
+    identity_mem: bool,
+    isa: &dyn cranelift_codegen::isa::TargetIsa,
+    track_dirty: bool,
+) -> Result<Option<CompiledCode>, String> {
     let arm_tso = matches!(isa.triple().architecture, target_lexicon::Architecture::Aarch64(_))
         && strict_arm_tso_enabled();
     let live_flags = compute_live_flags(decoded, stop_pc, identity_mem);
@@ -3537,6 +3747,10 @@ pub fn compile_function_for_isa(
             arm_tso,
             cur_live_flags: ALL_ARITH_FLAGS,
             usage,
+            dirty: 0xffff,
+            dirty_in: if track_dirty { Some(compute_dirty_in(decoded)) } else { None },
+            dirty_mismatch: false,
+            jump_tables: decoded.jump_tables.clone(),
             helper_gvs: [None; HELPER_COUNT],
             sig_load_u64,
             sig_store_u64,
@@ -3568,6 +3782,7 @@ pub fn compile_function_for_isa(
         for &start_pc in &sorted_starts {
             let blk = lower.blocks[&start_pc];
             lower.b.switch_to_block(blk);
+            lower.enter_block(start_pc);
 
             let mut pc = start_pc;
             let mut terminated = false;
@@ -3577,6 +3792,7 @@ pub fn compile_function_for_isa(
                 if pc != start_pc && lower.blocks.contains_key(&pc) {
                     // Fallthrough into next basic block
                     let next_blk = lower.blocks[&pc];
+                    lower.note_edge(pc);
                     if !identity_mem && steps_in_blk > 0 {
                         let s = lower.b.ins().load(types::I64, mf_trusted(), lower.cpu, 424);
                         let ns = lower.b.ins().iadd_imm(s, steps_in_blk as i64);
@@ -3603,6 +3819,9 @@ pub fn compile_function_for_isa(
             }
         }
 
+        if lower.dirty_mismatch {
+            return Ok(None);
+        }
         lower.b.switch_to_block(exit_blk);
         let rc = lower.b.block_params(exit_blk)[0];
         lower.b.ins().return_(&[rc]);
@@ -3644,5 +3863,5 @@ pub fn compile_function_for_isa(
         .map(|(off, uref)| (off, ctx.func.params.user_named_funcs()[uref].index as u16))
         .collect();
 
-    Ok(CompiledCode { bytes, relocs })
+    Ok(Some(CompiledCode { bytes, relocs }))
 }

@@ -9,8 +9,8 @@ android {
         applicationId = "io.github.solberlight.scarletnexus"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.2"
+        versionCode = 5
+        versionName = "0.3"
         ndk { abiFilters += "arm64-v8a" }
         // Profiling from adb (simpleperf) only in development builds: SNPORT_PROFILEABLE=1.
         manifestPlaceholders["profileable"] = (System.getenv("SNPORT_PROFILEABLE") == "1").toString()

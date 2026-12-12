@@ -173,8 +173,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let rbp = self.b.use_var(self.regs[5]);
                 let new_rbp = self.mem_load(rbp, 8);
                 let new_rsp = self.b.ins().iadd_imm(rbp, 8);
-                self.b.def_var(self.regs[5], new_rbp);
-                self.b.def_var(self.regs[4], new_rsp);
+                self.def_gpr(5, new_rbp);
+                self.def_gpr(4, new_rsp);
                 return Ok(Some(false));
             }
             Mnemonic::Xlatb => {
@@ -200,7 +200,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let target = ins.near_branch_target();
                 let rcx = self.b.use_var(self.regs[1]);
                 let nrcx = self.b.ins().iadd_imm(rcx, -1);
-                self.b.def_var(self.regs[1], nrcx);
+                self.def_gpr(1, nrcx);
                 let nz = self.b.ins().icmp_imm(IntCC::NotEqual, nrcx, 0);
                 let taken = match m {
                     Mnemonic::Loop => nz,

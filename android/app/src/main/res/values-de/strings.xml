@@ -49,6 +49,7 @@ Spielstände und Caches: %3$s</string>
     <string name="btn_steam_sign_in">Mit Steam anmelden</string>
     <string name="btn_steam_sign_in_again">Anderes Steam-Konto verwenden</string>
     <string name="status_checking_files">Spieldateien werden geprüft…</string>
+    <string name="status_cpu_unsupported">Die CPU dieses Geräts ist zu alt für diese Portierung. Sie braucht ARMv8.2-A (Snapdragon 845 oder neuer; empfohlen: Snapdragon 8 Gen 1 oder neuer). Fehlende CPU-Funktionen: %1$s</string>
     <string name="status_build_unknown">Spieldaten gefunden, aber ScarletNexus-Win64-Shipping.exe ist nicht der unterstützte Steam-Build (Build 8358165). Verwende die Dateien deiner eigenen Steam-Installation.</string>
     <string name="status_need_steam">Spieldaten gefunden. Melde dich mit Steam an, um zu bestätigen, dass dein Konto Scarlet Nexus besitzt; erst dann startet das Spiel.</string>
     <string name="status_ready_owned">Steam-Konto %1$s besitzt Scarlet Nexus. Bereit zum Spielen.</string>

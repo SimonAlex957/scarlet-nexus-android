@@ -25,8 +25,12 @@ const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 /// header). Bump the high byte when code generation changes in other ways.
 /// 3: shared cold exit block, branch-chain call probes with cold slow paths.
 /// 4: a unit spans all `.pdata` chunks of its function.
+/// 5: dirty-register tracking (bit 19 = `W64_JIT_DIRTY`), `switch` jump tables inside the
+///    unit (bit 20 = `W64_JIT_JUMP_TABLES`).
 fn cache_version() -> u32 {
-    (4u32 << 24)
+    (5u32 << 24)
+        | ((crate::lower::dirty_regs_enabled() as u32) << 19)
+        | ((crate::lower::jump_tables_enabled() as u32) << 20)
         | ((crate::lower::host_has_lse() as u32) << 16)
         | ((crate::lower::inline_calls_enabled() as u32) << 17)
         | ((crate::lower::inline_atomics_enabled() as u32) << 18)

@@ -1,0 +1,4 @@
+# Same CPU baseline as the native C/C++ code (tools/build_android_so.sh): ARMv8.2-A with LSE
+# atomics, RCpc, dot product and FP16, i.e. Snapdragon 845 and newer.
+[target.aarch64-linux-android]
+rustflags = ["-C", "target-feature=+lse,+rcpc,+fp16,+dotprod"]

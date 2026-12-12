@@ -7,7 +7,7 @@ description = "Clean-room on-device x86-64 to ARM64/x86-64 JIT backend for Scarl
 
 [lib]
 name = "cfjit"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]  # rlib: for examples/jitbench.rs
 
 [dependencies]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }

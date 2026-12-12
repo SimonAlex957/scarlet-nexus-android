@@ -64,6 +64,34 @@ public class Launcher extends Activity {
     static File userDir(Activity a) { return new File(a.getExternalFilesDir(null), "user"); }
     static File jitCacheDir(Activity a) { return new File(userDir(a), "jit_cache"); }
 
+    /**
+     * CPU features the native code is compiled for (tools/build_android_so.sh and jit/.cargo/config.toml:
+     * ARMv8.2-A with FP16, RCpc and dot product), as /proc/cpuinfo names them. Without them the game
+     * would crash with an illegal instruction, so the launcher won't start it.
+     */
+    private static final String[] CPU_FEATURES = { "atomics", "asimdrdm", "crc32", "fphp", "asimdhp", "lrcpc", "asimddp" };
+    private static String missingCpu;
+
+    /** The required CPU features this device lacks, space-separated; "" if none (or if /proc/cpuinfo can't be read). */
+    static synchronized String missingCpuFeatures() {
+        if (missingCpu != null) return missingCpu;
+        java.util.Set<String> have = new java.util.HashSet<>();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/cpuinfo"))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                int c = line.indexOf(':');
+                if (!line.startsWith("Features") || c < 0) continue;
+                for (String f : line.substring(c + 1).trim().split("\\s+")) have.add(f);
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            have.clear();
+        }
+        StringBuilder miss = new StringBuilder();
+        if (!have.isEmpty()) {
+            for (String f : CPU_FEATURES) if (!have.contains(f)) miss.append(miss.length() > 0 ? " " : "").append(f);
+        }
+        return missingCpu = miss.toString();
+    }
+
     private int dp(int v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
 
     private static long dirSize(File f) {
@@ -202,6 +230,13 @@ public class Launcher extends Activity {
     }
 
     private void refresh() {
+        String missing = missingCpuFeatures();
+        if (!missing.isEmpty()) {
+            play.setEnabled(false);
+            steamBtn.setVisibility(View.GONE);
+            status.setText(getString(R.string.status_cpu_unsupported, missing));
+            return;
+        }
         boolean ok = GameImporter.installed(gameDir(this));
         File pack = ok ? null : GameImporter.findPack(obbDir(this), GameImporter.HUB_FALLBACK);
         if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
