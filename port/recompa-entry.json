@@ -1,0 +1,34 @@
+{
+  "_note": "Draft for the Recompa catalog (https://recompa.app/index.json schema as of 2026-12-12). Fill forks[0].release with the first published APK (url, size, sha256, abis) and signer_sha256 before submitting.",
+  "id": "scarlet-nexus-android",
+  "name": "Scarlet Nexus Port",
+  "game": "Scarlet Nexus",
+  "original_platform": "pc",
+  "type": "recomp",
+  "description": "Clean-room x86-64 to ARM64 runtime for Scarlet Nexus (PC, Unreal Engine 4.25) that compiles the game's code on the device with a lazy JIT, using DXVK over Vulkan. Requires your own PC copy of the game. Work in progress.",
+  "forks": [
+    {
+      "repo": "SolberLight/scarlet-nexus-android",
+      "asset_pattern": "^ScarletNexus-Android-Lazy-[\\d.]+\\.apk$",
+      "package": "io.github.solberlight.scarletnexus",
+      "signer_sha256": null,
+      "release": null,
+      "history": []
+    }
+  ],
+  "requirements": {
+    "abi": ["arm64-v8a"],
+    "min_sdk": 29,
+    "vulkan": true
+  },
+  "assets": [
+    {
+      "id": "game",
+      "label": "Your Scarlet Nexus (PC, Win64) installation folder",
+      "accepted": [],
+      "manual": true,
+      "delivery": { "mode": "in_app_picker" },
+      "instructions_md": "Requires your own PC copy of *Scarlet Nexus* (Steam app 775500). Copy the complete installation folder (`ScarletNexus` and `Engine`) to your phone and select it from the app, or place it in `Android/data/io.github.solberlight.scarletnexus/files/game/`. The app checks that the files are Steam build 8358165 and asks you to sign in with Steam (QR code in the Steam mobile app) to confirm your account owns the game; the game only starts after that, and the files on disk are never changed. On the first launch, the app compiles the game code on the device and caches it.\nNever use copies, keys, or files from others."
+    }
+  ]
+}

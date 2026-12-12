@@ -1,0 +1,6 @@
+# Host graphics test image: the build image plus Vulkan (lavapipe), glslang/SPIRV tools
+# for DXVK's built-in shaders, Xvfb + Xlib for a presentable host window.
+FROM hp-dev:1
+RUN apt-get update && apt-get install -y --no-install-recommends glslang-tools spirv-tools libvulkan-dev \
+      mesa-vulkan-drivers vulkan-tools xvfb libx11-dev x11-utils imagemagick meson \
+    && rm -rf /var/lib/apt/lists/*

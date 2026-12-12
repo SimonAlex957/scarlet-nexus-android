@@ -1,0 +1,4 @@
+# Keep LF everywhere: the build runs these files inside a Linux container.
+* text=auto eol=lf
+*.png binary
+*.jar binary

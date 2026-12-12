@@ -1,0 +1,94 @@
+# Scarlet Nexus Port for Android (Clean-Room Lazy JIT)
+
+An unofficial, work-in-progress compatibility port that runs the PC release of *Scarlet Nexus*
+(Unreal Engine 4.25, Win64, Direct3D 11) on Android `arm64-v8a` devices, using your own copy of the game.
+
+It is a fork of [The Cabin Factory for Android](https://github.com/zwaetschge/the-cabin-factory-android)
+(MIT): a clean-room Windows runtime, an on-device x86-64 → ARM64 Cranelift lazy JIT, DXVK Native over
+Vulkan and an SDL3 launcher. See [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md) for what works.
+
+> **Status (v0.1): playable, work in progress.** Tested on an AYN Thor (Snapdragon 8 Gen 2, Android 13):
+> sign-in, menus, cutscenes and the tutorial play without visual problems with Mesa Turnip (see
+> [Graphics driver](#graphics-driver-adreno)). Menus and light scenes run at 60 fps at 1280×720; heavy
+> cutscenes and fights are CPU-bound on the game thread (about 25–45 fps measured before the v0.1 fix
+> described in [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md)). The first time new areas and effects
+> appear, shader compilation causes short hitches; they are cached for later runs.
+
+The on-screen pad hides itself while a hardware controller is connected (for example a handheld's built-in
+controls) and comes back when it disconnects. Touch tap and drag-to-look work either way.
+
+## Your own copy, and Steam ownership
+
+The APK contains **no** game code, symbols or assets. You supply the files from your own Steam copy, and the
+game only starts after **your Steam account has confirmed that it owns Scarlet Nexus**:
+
+1. **Build check.** The launcher hashes the executable's code section and only accepts the known Steam build
+   (8358165). Other builds and modified executables are refused.
+2. **Steam sign-in.** "Sign in with Steam" shows a QR code for the Steam mobile app (Steam's own sign-in; the
+   app never sees your password). With the resulting session, the launcher asks Steam whether the account owns
+   app 775500. Only the Steam ID and the time of the check are kept (30 days); the sign-in token is not stored.
+3. **Start.** Steam's DRM wrapper (SteamStub, entry point in `.bind`) normally performs this ownership check
+   through a running Steam client, which does not exist on Android. Once ownership is confirmed, the runtime
+   enters the game's own entry point in memory instead. The wrapper is checked (signature, app ID 775500,
+   unencrypted code) and the files on disk are never changed. Without a confirmed owner the runtime refuses to
+   start (`[mod] ... Steam DRM wrapper present ...; refusing to start`).
+
+This is for players running their own copy on their own device.
+
+## Requirements
+
+- Android 10+ (`minSdk 29`), `arm64-v8a`, Vulkan 1.1+, 12 GB RAM or more recommended.
+- Your own PC installation of *Scarlet Nexus* (~19 GB), containing:
+  - `ScarletNexus/Binaries/Win64/ScarletNexus-Win64-Shipping.exe` (Steam build 8358165, as installed by Steam) and `SDL2.dll`
+  - `ScarletNexus/Content/Paks/` (`pakchunk*-WindowsNoEditor.{pak,ucas,utoc,sig}`, `global.{ucas,utoc}`)
+  - `Engine/Binaries/ThirdParty/` (PhysX3, Ogg, Vorbis) and `Engine/Plugins/Experimental/BlastPlugin/Binaries/Win64/`
+
+## Installation
+
+1. Install the APK from `out/` (see Building).
+2. Open **Scarlet Nexus Port** and import your copy: **Choose Folder**, **Choose Data Pack (ZIP)**, or copy the
+   folder over USB to `Android/data/io.github.solberlight.scarletnexus/files/game/` (internal storage or SD card).
+3. Tap **Sign in with Steam** and scan the QR code with the Steam mobile app.
+4. Tap **Play**. The first launch compiles the game's functions on the device and caches them.
+
+## Graphics driver (Adreno)
+
+With Qualcomm's own Vulkan driver, Unreal's auto exposure occasionally reads a bad value, so the sky glow
+dims and recovers. With Mesa **Turnip** it is stable. The app can load a Turnip build you supply, as an
+adrenotools package (`meta.json` plus the driver `.so`):
+
+1. Unpack the package into `Android/data/io.github.solberlight.scarletnexus/files/driver/`.
+2. Start the game. The app copies the driver to its private storage and loads it through libadrenotools
+   instead of the system driver (log: `[vulkan] custom driver ... loaded`). No driver ships in the APK.
+
+To go back to the system driver, remove that folder or set `debug.snport.env` to `SN_VK_DRIVER=0`.
+
+## Building from source
+
+No game files are needed to build:
+
+```sh
+./build.sh --lazy        # Docker; writes out/ScarletNexus-Android-Lazy-<version>.apk
+```
+
+Without `SNPORT_KEYSTORE` the build signs with a local key it creates in `work/release.keystore`. Keep that
+file: an APK signed with a different key cannot be installed over an existing one.
+
+## Debug switches
+
+Set at game start from `adb shell setprop debug.snport.env "KEY=VALUE;KEY2=VALUE2"` (91 characters at most;
+from PowerShell, quote the value inside the device command):
+
+| Switch | Effect |
+|---|---|
+| `HP_STUTTER=1` | frame-time summaries every 150 frames, and each slow frame with its pipeline compiles |
+| `W64_PROF=1` | sampling profiler: every 20 s, the busiest threads with their hottest game functions, callers, runtime helpers and Windows calls |
+| `SN_VK_DRIVER=0` | use the system Vulkan driver even when a custom one is in `files/driver/` |
+| `SN_CVARS=r.X=1,r.Y=0` | extra `[SystemSettings]` lines for `Engine.ini` |
+| `DXVK_ASYNC=1`, `HP_RP_MODE=0/1/2` | DXVK async pipelines and render-pass barrier mode (both off by default; they caused flicker) |
+
+## License & credits
+
+MIT (see [LICENSE](LICENSE)). Upstream runtime, JIT and launcher by zwaetschge. Third-party components
+(Cranelift, iced-x86, DXVK Native, SDL3, libadrenotools) are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+*Scarlet Nexus* is © BANDAI NAMCO Entertainment Inc.; this project is not affiliated with or endorsed by it.
