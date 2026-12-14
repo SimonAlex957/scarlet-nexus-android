@@ -437,13 +437,13 @@ public class Launcher extends Activity {
                 @Override public void onProgress(SteamDepotDownloader.Progress p) {
                     while (true) {
                         int previous = lastPercent.get();
-                        if (p.percent <= previous) return;
-                        if (lastPercent.compareAndSet(previous, p.percent)) break;
+                        if (p.getPercent() <= previous) return;
+                        if (lastPercent.compareAndSet(previous, p.getPercent())) break;
                     }
                     ui.post(() -> {
-                        bar.setProgress(p.percent * 10);
+                        bar.setProgress(p.getPercent() * 10);
                         status.setText(getString(R.string.progress_downloading_steam,
-                                p.percent, p.completedFiles, p.totalFiles, p.currentFile));
+                                p.getPercent(), p.getCompletedFiles(), p.getTotalFiles(), p.getCurrentFile()));
                     });
                 }
                 @Override public void onStatus(String text) {
