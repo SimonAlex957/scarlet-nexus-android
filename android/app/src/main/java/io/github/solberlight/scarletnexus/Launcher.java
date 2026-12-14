@@ -32,12 +32,16 @@ public class Launcher extends Activity {
     static final String PREF_FULL_RES = "full_res";
     private TextView status;
     private ProgressBar bar;
-    private Button play, importBtn, packBtn, clearJitBtn, steamBtn;
+    private Button play, importBtn, packBtn, clearJitBtn, steamBtn, downloadBtn;
     /** True once the executable in gameDir is a Steam build this port supports (see GameImporter.KNOWN_TEXT_SHA256). */
     private volatile boolean buildOk;
     private volatile AlertDialog qrDialog;
     private android.os.ParcelFileDescriptor packFd;
     private GameImporter importer;
+    private volatile SteamAuthSession authSession;
+    private volatile SteamDepotDownloader depotDownloader;
+    private volatile boolean steamBusy;
+    private volatile boolean steamCancelRequested;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     /** Where the game data is imported to (Launcher import, USB copy). */
@@ -183,6 +187,26 @@ public class Launcher extends Activity {
         sp.topMargin = dp(8);
         col.addView(steamBtn, sp);
 
+        downloadBtn = new Button(this);
+        downloadBtn.setText(R.string.btn_download_steam);
+        downloadBtn.setVisibility(View.GONE);
+        downloadBtn.setOnClickListener(v -> {
+            steamCancelRequested = true;
+            if (depotDownloader != null) {
+                depotDownloader.cancel();
+                status.setText(R.string.status_download_cancelling);
+            } else if (authSession != null) {
+                new Thread(authSession::abort, "steam-auth-abort").start();
+                status.setText(R.string.status_download_cancelling);
+            } else if (steamBusy) {
+                if (qrDialog != null) qrDialog.dismiss();
+                finishSteamDownload(getString(R.string.imp_cancelled));
+            } else {
+                downloadFromSteam();
+            }
+        });
+        col.addView(downloadBtn, sp);
+
         CheckBox fullRes = new CheckBox(this);
         fullRes.setText(getString(R.string.cb_full_res, GameActivity.RENDER_MAX));
         fullRes.setTextColor(Color.rgb(232, 238, 232));
@@ -226,7 +250,7 @@ public class Launcher extends Activity {
     @Override protected void onResume() {
         super.onResume();
         updateJitCacheButton();
-        if (play != null && importer == null) refresh();
+        if (play != null && importer == null && !steamBusy) refresh();
     }
 
     private void refresh() {
@@ -243,9 +267,11 @@ public class Launcher extends Activity {
         play.setEnabled(false);
         if (!ok) {
             steamBtn.setVisibility(View.GONE);
+            downloadBtn.setVisibility(View.VISIBLE);
             status.setText(R.string.status_no_data);
             return;
         }
+        downloadBtn.setVisibility(View.GONE);
         status.setText(R.string.status_checking_files);
         File exe = new File(gameDir(this), GameImporter.MAIN_EXE);
         new Thread(() -> {
@@ -265,6 +291,7 @@ public class Launcher extends Activity {
     }
 
     private void showReadiness(boolean known) {
+        downloadBtn.setVisibility(View.GONE);
         buildOk = known;
         if (!known) {
             steamBtn.setVisibility(View.GONE);
@@ -280,6 +307,190 @@ public class Launcher extends Activity {
             steamBtn.setText(R.string.btn_steam_sign_in);
             status.setText(R.string.status_need_steam);
         }
+    }
+
+    private void downloadFromSteam() {
+        if (steamBusy) return;
+        steamBusy = true;
+        steamCancelRequested = false;
+        play.setEnabled(false);
+        importBtn.setEnabled(false);
+        packBtn.setEnabled(false);
+        steamBtn.setEnabled(false);
+        downloadBtn.setEnabled(true);
+        downloadBtn.setText(R.string.btn_cancel_download);
+        bar.setVisibility(View.VISIBLE);
+        bar.setProgress(0);
+
+        new Thread(() -> {
+            SteamTokenStore.Credentials credentials;
+            try {
+                credentials = SteamTokenStore.load(this);
+            } catch (Exception e) {
+                ui.post(() -> finishSteamDownload(getString(R.string.status_steam_session_error, e.getMessage())));
+                return;
+            }
+            if (steamCancelRequested) {
+                ui.post(() -> finishSteamDownload(getString(R.string.imp_cancelled)));
+                return;
+            }
+            if (credentials == null) {
+                ui.post(this::beginSteamLogin);
+            } else {
+                ui.post(() -> showSteamDownloadOptions(credentials));
+            }
+        }, "steam-download-start").start();
+    }
+
+    private void showSteamDownloadOptions(SteamTokenStore.Credentials credentials) {
+        qrDialog = new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.steam_saved_account, credentials.account))
+                .setItems(new CharSequence[] {
+                        getString(R.string.btn_resume_download),
+                        getString(R.string.btn_steam_switch_account)
+                }, (dialog, which) -> {
+                    if (which == 0) {
+                        new Thread(() -> runSteamDownload(credentials), "steam-download").start();
+                    } else {
+                        SteamTokenStore.clear(this);
+                        beginSteamLogin();
+                    }
+                })
+                .setOnCancelListener(dialog -> finishSteamDownload(getString(R.string.imp_cancelled)))
+                .show();
+    }
+
+    private void beginSteamLogin() {
+        SteamAuthSession session = new SteamAuthSession();
+        authSession = session;
+        ImageView qr = new ImageView(this);
+        TextView text = new TextView(this);
+        text.setText(R.string.steam_download_qr_text);
+        text.setPadding(0, dp(12), 0, 0);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(16), dp(24), dp(8));
+        box.addView(qr, new LinearLayout.LayoutParams(dp(220), dp(220)));
+        box.addView(text);
+        final boolean[] cancelled = { false };
+        qrDialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.qr_title)
+                .setView(box)
+                .setNegativeButton(R.string.qr_cancel, (d, w) -> {
+                    cancelled[0] = true;
+                    new Thread(session::abort, "steam-auth-abort").start();
+                })
+                .setOnCancelListener(d -> {
+                    cancelled[0] = true;
+                    new Thread(session::abort, "steam-auth-abort").start();
+                })
+                .show();
+
+        new Thread(() -> {
+            SteamAuthSession.Result result = null;
+            String failure = null;
+            try {
+                result = session.loginViaQr(new SteamAuthSession.Listener() {
+                    @Override public void onQr(String url) {
+                        ui.post(() -> qr.setImageBitmap(qrBitmap(url, dp(220))));
+                    }
+                    @Override public void onStatus(String message) {
+                        ui.post(() -> text.setText(message));
+                    }
+                });
+            } catch (Exception e) {
+                if (!cancelled[0]) failure = String.valueOf(e.getMessage());
+            } finally {
+                authSession = null;
+            }
+            if (cancelled[0] || steamCancelRequested) {
+                ui.post(() -> finishSteamDownload(getString(R.string.imp_cancelled)));
+                return;
+            }
+            if (result == null) {
+                final String message = failure == null ? "unknown error" : failure;
+                ui.post(() -> finishSteamDownload(getString(R.string.status_steam_error, message)));
+                return;
+            }
+            try {
+                SteamTokenStore.save(this, result.getAccountName(), result.getRefreshToken());
+                runSteamDownload(new SteamTokenStore.Credentials(result.getAccountName(), result.getRefreshToken()));
+            } catch (Exception e) {
+                ui.post(() -> finishSteamDownload(getString(R.string.status_steam_session_error, e.getMessage())));
+            }
+        }, "steam-qr-login").start();
+    }
+
+    private void runSteamDownload(SteamTokenStore.Credentials credentials) {
+        SteamDepotDownloader downloader = new SteamDepotDownloader(credentials.account, credentials.refreshToken);
+        depotDownloader = downloader;
+        String message = null;
+        SteamDepotDownloader.Result result = null;
+        boolean connected = false;
+        try {
+            ui.post(() -> status.setText(getString(R.string.status_connecting_steam, credentials.account)));
+            downloader.connect();
+            connected = true;
+            result = downloader.download(importDir(this), new SteamDepotDownloader.ProgressListener() {
+                private final java.util.concurrent.atomic.AtomicInteger lastPercent =
+                        new java.util.concurrent.atomic.AtomicInteger(-1);
+                @Override public void onProgress(SteamDepotDownloader.Progress p) {
+                    while (true) {
+                        int previous = lastPercent.get();
+                        if (p.percent <= previous) return;
+                        if (lastPercent.compareAndSet(previous, p.percent)) break;
+                    }
+                    ui.post(() -> {
+                        bar.setProgress(p.percent * 10);
+                        status.setText(getString(R.string.progress_downloading_steam,
+                                p.percent, p.completedFiles, p.totalFiles, p.currentFile));
+                    });
+                }
+                @Override public void onStatus(String text) {
+                    ui.post(() -> status.setText(text));
+                }
+            });
+            if (!GameImporter.installed(importDir(this))) {
+                throw new IllegalStateException(getString(R.string.status_download_incomplete));
+            }
+            File exe = new File(importDir(this), GameImporter.MAIN_EXE);
+            if (!GameImporter.KNOWN_TEXT_SHA256.contains(cachedTextSha(exe))) {
+                throw new IllegalStateException(getString(R.string.status_build_unknown));
+            }
+        } catch (Exception e) {
+            message = String.valueOf(e.getMessage());
+            if (!connected && message.contains("sign-in failed")) SteamTokenStore.clear(this);
+        } finally {
+            downloader.disconnect();
+            depotDownloader = null;
+        }
+        final SteamDepotDownloader.Result downloaded = result;
+        final String error = message;
+        ui.post(() -> {
+            if (error == null && downloaded != null) {
+                SteamOwnership.remember(this,
+                        new SteamOwnership.Outcome(true, downloaded.getSteamId(), downloaded.getAccountName()));
+                finishSteamDownload(getString(R.string.status_download_complete));
+                refresh();
+            } else {
+                finishSteamDownload(steamCancelRequested
+                        ? getString(R.string.imp_cancelled)
+                        : getString(R.string.status_steam_error, error));
+            }
+        });
+    }
+
+    private void finishSteamDownload(String message) {
+        steamBusy = false;
+        if (qrDialog != null) qrDialog.dismiss();
+        qrDialog = null;
+        bar.setVisibility(View.GONE);
+        importBtn.setEnabled(true);
+        packBtn.setEnabled(true);
+        steamBtn.setEnabled(true);
+        downloadBtn.setEnabled(true);
+        downloadBtn.setText(R.string.btn_download_steam);
+        status.setText(message);
     }
 
     /** Steam QR sign-in; keeps only whether the account owns the game (see SteamOwnership). */
@@ -331,9 +542,11 @@ public class Launcher extends Activity {
                 qrDialog = null;
                 if (cancelled[0]) return;
                 if (o != null && o.owned) {
+                    SteamTokenStore.clear(this);
                     SteamOwnership.remember(this, o);
                     refresh();
                 } else if (o != null) {
+                    SteamTokenStore.clear(this);
                     SteamOwnership.forget(this);
                     status.setText(getString(R.string.status_not_owned, o.account));
                     play.setEnabled(false);

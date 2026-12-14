@@ -1,4 +1,7 @@
-plugins { id("com.android.application") }
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
 
 android {
     namespace = "io.github.solberlight.scarletnexus"
@@ -41,7 +44,19 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 dependencies {
     // QR code for the Steam sign-in (Apache-2.0)
     implementation("com.google.zxing:core:3.5.3")
+    // On-device Steam authentication and SteamPipe depot downloads.
+    implementation("in.dragonbra:javasteam:1.6.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
+    implementation("com.squareup.zstd:zstd-kmp-okio:0.4.0")
+    implementation("com.squareup.okio:okio:3.16.0")
 }

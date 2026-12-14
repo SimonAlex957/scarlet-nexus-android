@@ -11,7 +11,7 @@
     <string name="status_data_found">Spieldaten gefunden (%1$s).</string>
     <string name="status_source_imported">importiert</string>
     <string name="status_source_hub">von Plum Hub</string>
-    <string name="status_no_data">Noch keine Spieldaten. Bitte importieren.</string>
+    <string name="status_no_data">Noch keine Spieldaten. Melde dich bei Steam an, um dein Spiel herunterzuladen, oder importiere es manuell.</string>
     <string name="status_jit_cache_cleared">JIT-Code-Cache geleert. Funktionen werden beim nächsten Start frisch kompiliert.</string>
     <string name="status_jit_cache_empty">leer</string>
     <string name="status_ready_to_play">%1$s Bereit zum Spielen.</string>
@@ -19,9 +19,9 @@
     <string name="status_pack_unreadable_err">Datenpaket nicht lesbar: %1$s</string>
     <string name="progress_extracting">Entpacke Datenpaket: %1$s … %2$.2f / %3$.2f GB%4$s</string>
     <string name="progress_copying">Kopiere %1$s … %2$.2f / %3$.2f GB%4$s</string>
-    <string name="help_text">Benötigt wird der Ordner deiner eigenen Steam-PC-Installation von Scarlet Nexus (Build 8358165; ScarletNexus/Binaries/Win64/ScarletNexus-Win64-Shipping.exe, ScarletNexus/Content/Paks und Engine; ca. 19 GB). Melde dich vor dem ersten Start mit Steam an, damit die App bestätigen kann, dass dein Konto das Spiel besitzt. Importiere ihn über „Ordner wählen“, kopiere ihn per USB nach
+    <string name="help_text">Melde dich mit dem Steam-Konto an, dem Scarlet Nexus gehört, und lade die unterstützten Windows-Spieldateien direkt auf dieses Telefon herunter (ca. 19 GB). Das Refresh-Token wird mit Android Keystore verschlüsselt. Alternativ kannst du deine PC-Installation über „Ordner wählen“ oder ein ZIP/ZIP64-Datenpaket über „Datenpaket (ZIP) wählen“ importieren. Das Spiel muss Steam-Build 8358165 sein. Dateien können auch kopiert werden nach
 %1$s
-(oder auf der SD-Karte nach Android/data/io.github.solberlight.scarletnexus/files/game), oder öffne ein ZIP/ZIP64-Datenpaket über „Datenpaket (ZIP) wählen“ bzw. lege es nach
+(oder auf der SD-Karte nach Android/data/io.github.solberlight.scarletnexus/files/game), oder lege ein ZIP-Datenpaket nach
 %2$s
 (wird beim nächsten Start automatisch entpackt).
 
@@ -48,6 +48,17 @@ Spielstände und Caches: %3$s</string>
     <string name="imp_write_failed">kann nicht schreiben: %1$s</string>
     <string name="btn_steam_sign_in">Mit Steam anmelden</string>
     <string name="btn_steam_sign_in_again">Anderes Steam-Konto verwenden</string>
+    <string name="btn_download_steam">Bei Steam anmelden und herunterladen</string>
+    <string name="btn_cancel_download">Steam-Download abbrechen</string>
+    <string name="steam_saved_account">Steam-Konto: %1$s</string>
+    <string name="btn_resume_download">Herunterladen oder fortsetzen</string>
+    <string name="btn_steam_switch_account">Mit anderem Konto anmelden</string>
+    <string name="status_download_cancelling">Wird abgebrochen… Fertige Dateien bleiben erhalten und können später fortgesetzt werden.</string>
+    <string name="status_connecting_steam">Verbindung mit Steam als %1$s…</string>
+    <string name="progress_downloading_steam">Steam-Download… %1$d%% (%2$d/%3$d Dateien) %4$s</string>
+    <string name="status_download_complete">Steam-Download abgeschlossen. Spielversion wird geprüft…</string>
+    <string name="status_download_incomplete">Steam meldet den Abschluss, aber erforderliche Spieldateien fehlen.</string>
+    <string name="status_steam_session_error">Gespeicherte Steam-Sitzung kann nicht gelesen werden: %1$s</string>
     <string name="status_checking_files">Spieldateien werden geprüft…</string>
     <string name="status_cpu_unsupported">Die CPU dieses Geräts ist zu alt für diese Portierung. Sie braucht ARMv8.2-A (Snapdragon 845 oder neuer; empfohlen: Snapdragon 8 Gen 1 oder neuer). Fehlende CPU-Funktionen: %1$s</string>
     <string name="status_build_unknown">Spieldaten gefunden, aber ScarletNexus-Win64-Shipping.exe ist nicht der unterstützte Steam-Build (Build 8358165). Verwende die Dateien deiner eigenen Steam-Installation.</string>
@@ -57,6 +68,7 @@ Spielstände und Caches: %3$s</string>
     <string name="status_steam_error">Steam-Anmeldung fehlgeschlagen: %1$s</string>
     <string name="qr_title">Mit Steam anmelden</string>
     <string name="qr_text">Öffne in der Steam-App den Steam Guard, tippe auf den QR-Scanner und scanne diesen Code. Die App speichert nur, ob dein Konto Scarlet Nexus besitzt (30 Tage); kein Passwort und kein Token.</string>
+    <string name="steam_download_qr_text">Öffne in der Steam-App den Steam Guard, tippe auf den QR-Scanner und bestätige die Anmeldung. Dein Passwort wird nie abgefragt. Ein Refresh-Token wird mit Android Keystore verschlüsselt gespeichert, damit der Download fortgesetzt werden kann.</string>
     <string name="qr_cancel">Abbrechen</string>
     <string name="qr_expired">Der Anmeldecode ist abgelaufen. Bitte erneut versuchen.</string>
 </resources>

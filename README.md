@@ -17,16 +17,23 @@ Vulkan and an SDL3 launcher. See [`port/RECOMP_STATUS.md`](port/RECOMP_STATUS.md
 The on-screen pad hides itself while a hardware controller is connected (for example a handheld's built-in
 controls) and comes back when it disconnects. Touch tap and drag-to-look work either way.
 
-## Your own copy, and Steam ownership
+## Steam download, your own copy, and ownership
 
-The APK contains **no** game code, symbols or assets. You supply the files from your own Steam copy, and the
-game only starts after **your Steam account has confirmed that it owns Scarlet Nexus**:
+The APK contains **no** game code, symbols or assets. On first launch, sign in with the Steam mobile app and
+the app downloads the Windows game depots directly to the phone. Steam account access is used to request the
+game's depot manifests, entitlement-gated decryption keys and CDN files. Downloaded chunks and files are
+SHA-1 checked against Steam's manifests, and incomplete files can resume after interruption. The refresh
+token is encrypted with Android Keystore and is never written in plaintext.
 
-1. **Build check.** The launcher hashes the executable's code section and only accepts the known Steam build
-   (8358165). Other builds and modified executables are refused.
-2. **Steam sign-in.** "Sign in with Steam" shows a QR code for the Steam mobile app (Steam's own sign-in; the
-   app never sees your password). With the resulting session, the launcher asks Steam whether the account owns
-   app 775500. Only the Steam ID and the time of the check are kept (30 days); the sign-in token is not stored.
+This uses the community JavaSteam client implementation of Steam's client/CDN protocol; Valve does not provide
+a public Steamworks API for third-party game downloads, and this integration is unofficial. It downloads the
+public Windows depots for app 775500 and requires an account entitled to the game. Plan for about 19 GB of
+free space and a reliable connection. The app also continues to support manual folder and ZIP/ZIP64 imports.
+
+1. **Build check.** The launcher hashes the executable's code section and only accepts the supported Steam
+   build (8358165). Other builds and modified executables are refused.
+2. **Steam sign-in.** The QR code is approved in Steam Mobile; the app never asks for your password. The
+   authenticated Steam client session must be entitled to app 775500 before depot keys are provided.
 3. **Start.** Steam's DRM wrapper (SteamStub, entry point in `.bind`) normally performs this ownership check
    through a running Steam client, which does not exist on Android. Once ownership is confirmed, the runtime
    enters the game's own entry point in memory instead. The wrapper is checked (signature, app ID 775500,
@@ -40,18 +47,16 @@ This is for players running their own copy on their own device.
 - Android 10+ (`minSdk 29`), `arm64-v8a`, Vulkan 1.1+, 12 GB RAM or more recommended.
 - An ARMv8.2-A CPU with LSE atomics, RCpc, dot product and FP16: Snapdragon 845 or newer; Snapdragon 8 Gen 1
   or newer recommended. The launcher checks `/proc/cpuinfo` and won't start the game on older CPUs.
-- Your own PC installation of *Scarlet Nexus* (~19 GB), containing:
-  - `ScarletNexus/Binaries/Win64/ScarletNexus-Win64-Shipping.exe` (Steam build 8358165, as installed by Steam) and `SDL2.dll`
-  - `ScarletNexus/Content/Paks/` (`pakchunk*-WindowsNoEditor.{pak,ucas,utoc,sig}`, `global.{ucas,utoc}`)
-  - `Engine/Binaries/ThirdParty/` (PhysX3, Ogg, Vorbis) and `Engine/Plugins/Experimental/BlastPlugin/Binaries/Win64/`
+- A Steam account that owns *Scarlet Nexus*, a network connection, and about 19 GB of free phone storage.
 
 ## Installation
 
 1. Install the APK from `out/` (see Building).
-2. Open **Scarlet Nexus Port** and import your copy: **Choose Folder**, **Choose Data Pack (ZIP)**, or copy the
-   folder over USB to `Android/data/io.github.solberlight.scarletnexus/files/game/` (internal storage or SD card).
-3. Tap **Sign in with Steam** and scan the QR code with the Steam mobile app.
-4. Tap **Play**. The first launch compiles the game's functions on the device and caches them
+2. Open **Scarlet Nexus Port**, tap **Sign in and download from Steam**, then scan and approve the QR code with
+   Steam Mobile. The first download is about 19 GB; completed files are retained if you cancel or lose
+   connection. Alternatively, import your own PC installation via **Choose Folder** or a ZIP/ZIP64 pack via
+   **Choose Data Pack (ZIP)**.
+3. Tap **Play**. The first launch compiles the game's functions on the device and caches them
    (`files/user/jit_cache/`, about 190 MB): expect a black screen for one to three minutes, then short
    hitches the first time each area runs. Later launches load the cache and start quickly. An update that
    changes the generated code starts a new cache the same way; the previous version's file is kept (one

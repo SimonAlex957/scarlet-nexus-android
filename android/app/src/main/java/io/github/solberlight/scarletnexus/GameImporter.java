@@ -29,6 +29,7 @@ import java.util.zip.InflaterInputStream;
  */
 final class GameImporter {
     static final String MAIN_EXE = "ScarletNexus/Binaries/Win64/ScarletNexus-Win64-Shipping.exe";
+    static final String STEAM_DOWNLOAD_MARKER = ".steam-download-in-progress";
 
     interface Progress { void update(String file, long done, long total, long bytesPerSecond); }
 
@@ -61,10 +62,21 @@ final class GameImporter {
     }
 
     static boolean installed(File dir) {
+        return !new File(dir, STEAM_DOWNLOAD_MARKER).exists() && hasRequiredFiles(dir);
+    }
+
+    static boolean hasRequiredFiles(File dir) {
         return new File(dir, MAIN_EXE).isFile()
             && new File(dir, "ScarletNexus/Content/Paks/pakchunk0-WindowsNoEditor.pak").isFile()
             && new File(dir, "ScarletNexus/Content/Paks/global.ucas").isFile()
             && new File(dir, "ScarletNexus/Content/Paks/global.utoc").isFile();
+    }
+
+    static void clearSteamDownloadMarkerIfInstalled(File dir) throws IOException {
+        if (!hasRequiredFiles(dir)) return;
+        File marker = new File(dir, STEAM_DOWNLOAD_MARKER);
+        if (marker.exists() && !marker.delete())
+            throw new IOException("Could not clear the incomplete Steam download marker.");
     }
 
     /**
@@ -188,6 +200,7 @@ final class GameImporter {
                     copy(in, out, d.rel);
                 }
             }
+            clearSteamDownloadMarkerIfInstalled(dest);
             return new Result(true, ctx.getString(R.string.imp_done, files.size(), total / 1e9));
         } catch (Exception e) {
             return new Result(false, ctx.getString(R.string.imp_failed, String.valueOf(e.getMessage())));
@@ -363,6 +376,7 @@ final class GameImporter {
                 if (out.isFile() && out.length() == e.size) { done += e.size; tick(rel); }
                 else try (InputStream in = openEntryStream(ch, e)) { copy(in, out, rel); }
             }
+            clearSteamDownloadMarkerIfInstalled(dest);
         } catch (Exception e) {
             return new Result(false, ctx.getString(R.string.imp_extract_failed, String.valueOf(e.getMessage())));
         }

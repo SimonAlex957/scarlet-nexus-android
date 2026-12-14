@@ -34,5 +34,20 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: MIT / Public Domain (Unlicense)
 - **Usage**: Optional runtime utility headers.
 
+## JavaSteam
+- **Project**: <https://github.com/Longi94/JavaSteam>
+- **License**: MIT License
+- **Usage**: Steam account authentication and Steam content/CDN access for on-device game downloads.
+
+## Bouncy Castle, Okio, and Zstandard
+- **Projects**: <https://www.bouncycastle.org/>, <https://github.com/square/okio>, <https://github.com/square/zstd-kmp>
+- **Licenses**: MIT (Bouncy Castle), Apache License 2.0 (Okio and Zstandard)
+- **Usage**: Cryptographic provider, I/O utilities, and Zstandard decompression used by Steam depot downloads.
+
+## Kotlinx Coroutines
+- **Project**: <https://github.com/Kotlin/kotlinx.coroutines>
+- **License**: Apache License 2.0
+- **Usage**: Asynchronous Steam client and depot operations.
+
 ## Game Trademarks & Copyright
-*Scarlet Nexus* is a trademark and copyrighted work of BANDAI NAMCO Entertainment Inc. Unreal Engine is a trademark or registered trademark of Epic Games, Inc. This is an independent, unofficial open-source compatibility project and is not affiliated with or endorsed by BANDAI NAMCO Entertainment Inc., BANDAI NAMCO Studios Inc., or Epic Games, Inc. You must own a legal PC copy of the game to supply the game files. The game starts only after the player's Steam account has confirmed ownership of the game (Steam sign-in); the game files are never modified.
+*Scarlet Nexus* is a trademark and copyrighted work of BANDAI NAMCO Entertainment Inc. Unreal Engine is a trademark or registered trademark of Epic Games, Inc. This is an independent, unofficial open-source compatibility project and is not affiliated with or endorsed by BANDAI NAMCO Entertainment Inc., BANDAI NAMCO Studios Inc., Valve, or Epic Games, Inc. A Steam account entitled to the game is required for direct downloads. Game files are downloaded to the player's device, are not included with the APK, and are never modified.

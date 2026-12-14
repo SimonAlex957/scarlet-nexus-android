@@ -5,7 +5,7 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- INTERNET: only for the Steam sign-in that confirms the account owns the game (SteamOwnership). -->
+    <!-- Steam sign-in, ownership checks, and authenticated depot downloads. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- allowNativeHeapPointerTagging=false: guest x86-64 code treats pointers as plain 64-bit integers. -->
     <application
